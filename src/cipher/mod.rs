@@ -2,12 +2,9 @@ use std::fmt;
 
 use aes_gcm_siv::{
     Aes256GcmSiv, Nonce as AesNonce,
-    aead::{AeadInOut, KeyInit as _},
+    aead::{AeadInOut, KeyInit},
 };
-use chacha20poly1305::{
-    Key, XChaCha20Poly1305, XNonce,
-    aead::{AeadInPlace, KeyInit},
-};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 use crate::{Plaintext, errors::VaultError, secret_key::SecretKey};
@@ -123,18 +120,18 @@ impl Cipher {
         // that state between calls. SecretKey's lock does not cover those
         // temporary values.
         match self.id {
-            CipherId::XChaCha20Poly1305 => {
-                XChaCha20Poly1305::new(Key::from_slice(self.key.expose_secret()))
-                    .encrypt_in_place(XNonce::from_slice(nonce), aad, &mut *buffer)
-                    .map_err(|_| ())
-            }
+            CipherId::XChaCha20Poly1305 => XChaCha20Poly1305::new(self.key.expose_secret().into())
+                .encrypt_in_place(
+                    <&XNonce>::try_from(nonce).expect("nonce length was checked"),
+                    aad,
+                    &mut *buffer,
+                ),
             CipherId::Aes256GcmSiv => Aes256GcmSiv::new(self.key.expose_secret().into())
                 .encrypt_in_place(
                     <&AesNonce>::try_from(nonce).expect("nonce length was checked"),
                     aad,
                     &mut *buffer,
-                )
-                .map_err(|_| ()),
+                ),
         }
         .map_err(|_| VaultError::CryptoError("encryption failed".to_string()))?;
 
@@ -159,18 +156,18 @@ impl Cipher {
         // erased if the operation fails or unwinds.
         let mut buffer = Zeroizing::new(ciphertext.to_vec());
         match self.id {
-            CipherId::XChaCha20Poly1305 => {
-                XChaCha20Poly1305::new(Key::from_slice(self.key.expose_secret()))
-                    .decrypt_in_place(XNonce::from_slice(nonce), aad, &mut *buffer)
-                    .map_err(|_| ())
-            }
+            CipherId::XChaCha20Poly1305 => XChaCha20Poly1305::new(self.key.expose_secret().into())
+                .decrypt_in_place(
+                    <&XNonce>::try_from(nonce).expect("nonce length was checked"),
+                    aad,
+                    &mut *buffer,
+                ),
             CipherId::Aes256GcmSiv => Aes256GcmSiv::new(self.key.expose_secret().into())
                 .decrypt_in_place(
                     <&AesNonce>::try_from(nonce).expect("nonce length was checked"),
                     aad,
                     &mut *buffer,
-                )
-                .map_err(|_| ()),
+                ),
         }
         .map_err(|_| VaultError::CryptoError("decryption failed".to_string()))?;
 

@@ -84,10 +84,8 @@ impl Argon2Kdf {
         let mut output = SecretKey::zeroed()?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, self.params.clone());
 
-        // Argon2's workspace contains password-derived data. Its allocating API
-        // does not erase that workspace in version 0.5, so own it here inside
-        // Zeroizing. It is then wiped on success and on early returns.
-        // This workspace is still ordinary memory that the OS can swap out.
+        // Own the Argon2 workspace so Zeroizing wipes its password-derived data
+        // on success and early returns. This is ordinary memory the OS can swap out.
         // Reserving first lets us report allocation failure as an error;
         // resize_with then creates the blocks in that already reserved space.
         let mut memory = Zeroizing::new(Vec::<Block>::new());

@@ -178,9 +178,9 @@ library does not change those settings.
 
 The cipher libraries also create temporary internal state from the raw keys.
 We create it for each operation instead of retaining it between operations.
-Cleanup features are enabled for AES, POLYVAL, and HMAC, alongside our key and
-working-buffer cleanup. This does not guarantee that every intermediate value
-inside a dependency is erased.
+Cleanup features are enabled for ChaCha20-Poly1305, AES, POLYVAL, and HMAC,
+alongside our key and working-buffer cleanup. This does not guarantee that every
+intermediate value inside a dependency is erased.
 
 ### What gets wiped, and what can still reach disk
 

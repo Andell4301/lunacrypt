@@ -1,23 +1,14 @@
-# LunaCrypt 0.1.2
+# LunaCrypt 0.1.3
 
 This release updates direct dependency requirements and the locked dependencies
 used for source builds and release executables.
 
-## Security update
-
-The locked dependencies now use `rustix` 1.1.6 instead of 1.1.5, addressing
-[RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486.html).
-Affected extended-attribute functions can mark unwritten memory as initialized
-when called with a zero-length buffer. The advisory lists 1.1.6 and newer as
-patched. The minimum `rustix` requirement is also raised to 1.1.6.
-
 ## Dependency updates
 
-- Raise dependency requirements for `cap-std`, `getrandom`, `memmap2`, `rustix`,
-  `thiserror`, and `zeroize` to their updated patch versions.
-- Refresh `Cargo.lock`, including `ctutils` 0.4.8, `zeroize` 1.9.2,
-  `rustix` 1.1.6, and updates to CLI and transitive dependencies.
-- Keep the Unicode normalization and case-folding dependency pins unchanged.
+- Upgrade `argon2` to 0.6.0 and `chacha20poly1305` to 0.11.0. Enable the new
+  ChaCha20-Poly1305 `zeroize` feature to preserve key wiping.
+- Update `cap-fs-ext` to 4.0.3, `region` to 4.0.2, and the Windows dependency
+  `winx` to 0.36.5. Refresh the lockfile, including `clap` 4.6.10.
 
 ## Compatibility and upgrading
 
@@ -25,7 +16,7 @@ patched. The minimum `rustix` requirement is also raised to 1.1.6.
   do not require Rust.
 - The public API, CLI commands, and vault format are unchanged. Existing vaults
   remain compatible; no migration is required.
-- CLI users should replace their executable with the 0.1.2 download. Source
+- CLI users should replace their executable with the 0.1.3 download. Source
   builds should use `--locked` to select this release's dependency versions.
 - Library users should update LunaCrypt and their application's `Cargo.lock`.
   LunaCrypt's lockfile does not control dependency versions in consuming

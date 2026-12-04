@@ -1,6 +1,6 @@
 [package]
 name = "lunacrypt"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.87"
 description = "Portable authenticated encrypted file vault"
@@ -32,29 +32,30 @@ aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes",
 # Enable wiping in AES and POLYVAL too. aes-gcm-siv's feature doesn't enable theirs.
 aes = { version = "0.9", features = ["zeroize"] }
 polyval = { version = "0.7", features = ["zeroize"] }
-argon2 = { version = "0.5.3", features = ["zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["zeroize"] }
 byte-unit = { version = "5.2.6", default-features = false, features = ["byte", "std"], optional = true }
-cap-fs-ext = "=4.0.2"
+cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
-chacha20poly1305 = "0.10.1"
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4", features = ["derive"], optional = true }
 fs2 = "0.4.3"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 memmap2 = "0.9.12"
-region = "4.0.1"
+region = "4.0.2"
 rpassword = { version = "7", optional = true }
 rustix = { version = "1.1.6", features = ["fs"] }
 secrecy = "0.10.3"
 sha2 = { version = "0.11.0", features = ["zeroize"] }
 thiserror = "2.0.21"
 zeroize = "1.9.2"
+# New Unicode tables can change which filenames are valid or collide in existing vaults, so keep these pinned.
 unicode-normalization = "=0.1.24"
 focaccia = "=2.0.0"
 
 [target.'cfg(windows)'.dependencies]
-winx = "0.36.4"
+winx = "0.36.5"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Tests that lower the limit on locked memory run in a separate process,
