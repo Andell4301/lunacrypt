@@ -413,7 +413,7 @@ impl Volume {
 
         let epoch = self.reader_session.activate(&self.file, || {
             let key = expand_key(self.header_payload.master_key(), KeyDomain::FileData)?;
-            Ok(Cipher::new(self.header_payload.fields().cipher_id, key))
+            Cipher::new(self.data_cipher.id(), key)
         })?;
 
         Ok(VaultFileReader {
@@ -481,7 +481,7 @@ mod tests {
                 .activate(&source, || {
                     let mut key = SecretKey::zeroed()?;
                     key.expose_secret_mut().fill(7);
-                    Ok(Cipher::new(crate::CipherId::default(), key))
+                    Cipher::new(crate::CipherId::default(), key)
                 })
                 .unwrap();
             assert!(Arc::ptr_eq(

@@ -12,6 +12,8 @@ pub enum KeyDomain {
     HeaderAuthentication,
     FileData,
     Metadata,
+    CascadeAesLayer,
+    CascadeXChaChaLayer,
 }
 
 impl KeyDomain {
@@ -21,6 +23,8 @@ impl KeyDomain {
             Self::HeaderAuthentication => b"lunacrypt-v1-header-authentication",
             Self::FileData => b"lunacrypt-v1-file-data",
             Self::Metadata => b"lunacrypt-v1-metadata",
+            Self::CascadeAesLayer => b"lunacrypt-v2-cascade-aes-layer",
+            Self::CascadeXChaChaLayer => b"lunacrypt-v2-cascade-xchacha-layer",
         }
     }
 }
@@ -29,10 +33,27 @@ impl KeyDomain {
 /// and purpose always give the same result, so we do not have to store subkeys.
 /// The result is locked in memory before any derived bytes are written into it.
 pub fn expand_key(master_key: &SecretKey, domain: KeyDomain) -> Result<SecretKey, VaultError> {
+    expand_key_with_info(master_key, &[domain.label()])
+}
+
+/// Uses the first half of the stored cascade nonce to select an AES key.
+/// Its other half is the AES nonce, so an AES key and nonce repeat only if
+/// the full stored nonce repeats, apart from HKDF output collisions.
+pub(crate) fn expand_cascade_aes_record_key(
+    layer_key: &SecretKey,
+    nonce_prefix: &[u8],
+) -> Result<SecretKey, VaultError> {
+    expand_key_with_info(
+        layer_key,
+        &[b"lunacrypt-v2-cascade-aes-record", nonce_prefix],
+    )
+}
+
+fn expand_key_with_info(key_material: &SecretKey, info: &[&[u8]]) -> Result<SecretKey, VaultError> {
     let mut key = SecretKey::zeroed()?;
-    let hk = Hkdf::<Sha256>::from_prk(master_key.expose_secret())
-        .map_err(|_| VaultError::KdfError("invalid master key length".to_string()))?;
-    hk.expand(domain.label(), key.expose_secret_mut())
+    let hk = Hkdf::<Sha256>::from_prk(key_material.expose_secret())
+        .map_err(|_| VaultError::KdfError("invalid input key length".to_string()))?;
+    hk.expand_multi_info(info, key.expose_secret_mut())
         .map_err(|_| VaultError::KdfError("failed to derive a vault subkey".to_string()))?;
     Ok(key)
 }
@@ -50,6 +71,8 @@ mod tests {
             KeyDomain::HeaderAuthentication,
             KeyDomain::FileData,
             KeyDomain::Metadata,
+            KeyDomain::CascadeAesLayer,
+            KeyDomain::CascadeXChaChaLayer,
         ];
         let keys: Vec<_> = domains
             .iter()

@@ -1,16 +1,16 @@
 use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
     io,
     path::{Component, Path, PathBuf},
 };
 
 use cap_fs_ext::DirExt;
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, DirBuilder},
-};
+use cap_std::{ambient_authority, fs::Dir};
 
 use super::{
     Volume,
+    file_identity::{FileIdentity, file_type_and_identity},
     path_io::{PendingFile, parent_or_current_dir, sync_directory},
 };
 use crate::errors::VaultError;
@@ -19,39 +19,77 @@ fn portable_relative_path(path: &str) -> PathBuf {
     path.split('/').collect()
 }
 
-/// Opens one directory at a time without following symbolic links. Creates
-/// missing directories with private permissions on Unix and saves each parent's
-/// change where directory synchronization is supported.
-fn create_directories(root: &Dir, path: &Path) -> Result<Dir, VaultError> {
+fn subtree_relative<'a>(path: &'a str, prefix: &str) -> Result<&'a str, VaultError> {
+    path.strip_prefix(prefix)
+        .ok_or_else(|| VaultError::corrupt("subtree path escaped its catalog prefix"))
+}
+
+fn create_directory(parent: &Dir, name: &OsStr) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let base = super::windows_paths::directory_path(parent)?;
+        std::fs::create_dir(super::windows_paths::child_path(&base, name)?)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut builder = cap_std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use cap_std::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        parent.create_dir_with(name, &builder)
+    }
+}
+
+fn create_and_open_directory(parent: &Dir, name: &OsStr) -> Result<Dir, VaultError> {
+    #[cfg(target_os = "macos")]
+    super::macos_permissions::check_directory_parent(parent)?;
+    let created = match create_directory(parent, name) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => {
+            return Err(VaultError::from_io(
+                "failed to create an extraction directory",
+                error,
+            ));
+        }
+    };
+    let directory = parent
+        .open_dir_nofollow(name)
+        .map_err(|error| VaultError::from_io("failed to open an extraction directory", error))?;
+    if created {
+        #[cfg(target_os = "macos")]
+        super::macos_permissions::check_new_output(&directory)?;
+        sync_directory(parent)?;
+    }
+    Ok(directory)
+}
+
+/// Opens each component without following links. During preparation, missing
+/// directories are created with mode 0700 on Unix and synchronized.
+fn open_directories(root: &Dir, path: &Path, create_missing: bool) -> Result<Dir, VaultError> {
     let mut parent = root
         .try_clone()
         .map_err(|error| VaultError::from_io("failed to retain an extraction directory", error))?;
-    let mut builder = DirBuilder::new();
-    builder.recursive(false);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
     for component in path.components() {
         let name = match component {
             Component::CurDir => continue,
             Component::Normal(name) => name,
             _ => return Err(VaultError::FileError("invalid extraction path".to_string())),
         };
-        match parent.create_dir_with(name, &builder) {
-            Ok(()) => sync_directory(&parent)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        parent = match parent.open_dir_nofollow(name) {
+            Ok(directory) => directory,
+            Err(error) if create_missing && error.kind() == io::ErrorKind::NotFound => {
+                create_and_open_directory(&parent, name)?
+            }
             Err(error) => {
                 return Err(VaultError::from_io(
-                    "failed to create an extraction directory",
+                    "failed to open an extraction directory",
                     error,
                 ));
             }
-        }
-        parent = parent.open_dir_nofollow(name).map_err(|error| {
-            VaultError::from_io("failed to open an extraction directory", error)
-        })?;
+        };
     }
     Ok(parent)
 }
@@ -59,15 +97,14 @@ fn create_directories(root: &Dir, path: &Path) -> Result<Dir, VaultError> {
 fn open_destination(destination: &Path) -> Result<Dir, VaultError> {
     // The destination may not exist yet. Find a parent we can open, then create
     // the missing directories through that handle. This keeps us in the same
-    // directory if a parent is renamed, and gives new directories private Unix
-    // permissions from the moment they are created.
+    // directory if a parent is renamed, and lets us set the Unix mode at creation.
     let mut ancestor = destination;
     let mut missing = Vec::new();
     loop {
         match Dir::open_ambient_dir(ancestor, ambient_authority()) {
             Ok(root) => {
                 let relative: PathBuf = missing.iter().rev().collect();
-                return create_directories(&root, &relative);
+                return open_directories(&root, &relative, true);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let name = ancestor.file_name().ok_or_else(|| {
@@ -86,17 +123,36 @@ fn open_destination(destination: &Path) -> Result<Dir, VaultError> {
     }
 }
 
+fn directory_identity(directory: &Dir) -> Result<FileIdentity, VaultError> {
+    let (_, identity) = file_type_and_identity(directory).map_err(|error| {
+        VaultError::from_io("failed to identify an extraction directory", error)
+    })?;
+    Ok(identity)
+}
+
+fn record_directory<'a>(
+    directories: &mut BTreeMap<FileIdentity, &'a str>,
+    directory: &Dir,
+    relative: &'a str,
+) -> Result<(), VaultError> {
+    if directories
+        .insert(directory_identity(directory)?, relative)
+        .is_some()
+    {
+        return Err(VaultError::FileError(format!(
+            "destination directory for '{relative}' conflicts with another stored directory"
+        )));
+    }
+    Ok(())
+}
+
 impl Volume {
     fn extract_file_in_directory(
         &self,
         source: &str,
-        root: &Dir,
-        target: &Path,
+        parent: Dir,
+        target_name: &OsStr,
     ) -> Result<(), VaultError> {
-        let target_name = target
-            .file_name()
-            .ok_or_else(|| VaultError::FileError("invalid extraction filename".to_string()))?;
-        let parent = create_directories(root, parent_or_current_dir(target))?;
         let (pending, mut file) = PendingFile::create_in(parent, target_name)?;
         // A later chunk can fail authentication after earlier chunks were
         // written. Keep them in the temporary file until the whole file passes,
@@ -112,9 +168,10 @@ impl Volume {
     /// Extracts one file under the requested name only after it is complete.
     /// Existing destination files are never overwritten.
     ///
-    /// Plaintext is first written to a temporary file in the same directory,
-    /// accessible only to its owner on Unix (mode 0600). It receives the requested
-    /// name only after every chunk passes authentication.
+    /// Plaintext is first written to a temporary file in the same directory.
+    /// Unix requests mode 0600. On macOS, creation fails if the filesystem
+    /// cannot confirm owner-only access. The file receives the requested name
+    /// only after every chunk passes authentication.
     /// The destination's parent directory must already exist.
     ///
     /// # Errors
@@ -139,7 +196,7 @@ impl Volume {
             .map_err(|error| {
             VaultError::from_io("failed to open the extraction destination", error)
         })?;
-        self.extract_file_in_directory(source, &root, Path::new(file_name))
+        self.extract_file_in_directory(source, root, file_name)
     }
 
     /// Extracts a stored directory's contents beneath `destination`.
@@ -151,9 +208,12 @@ impl Volume {
     /// and directories behind; those earlier changes are not undone.
     ///
     /// Files and directories inside the destination are accessed through open
-    /// directory handles; symbolic links to directories are rejected. New
-    /// directories are accessible only to their owner on Unix (mode 0700).
+    /// directory handles; symbolic links to directories are rejected. Unix
+    /// requests mode 0700 for new directories. On macOS, newly created
+    /// directories must pass the same owner-only checks as output files.
     /// The caller-selected destination itself may pass through symbolic links.
+    /// If two stored directories resolve to the same destination directory,
+    /// extraction fails before publishing any file.
     ///
     /// # Errors
     ///
@@ -185,19 +245,53 @@ impl Volume {
         }
 
         let root = open_destination(destination)?;
-        for entry in entries.into_iter().skip(1) {
-            let relative = entry
-                .path
-                .strip_prefix(&prefix)
-                .ok_or_else(|| VaultError::corrupt("subtree path escaped its catalog prefix"))?;
-            let target = portable_relative_path(relative);
-            if entry.is_directory {
-                let directory = create_directories(&root, &target)?;
-                sync_directory(&directory)?;
-            } else {
-                self.extract_file_in_directory(&entry.path, &root, &target)?;
+        // A filesystem may give a directory another name, such as a Windows
+        // 8.3 alias. Identify all directories before publishing plaintext so
+        // distinct catalog folders cannot accidentally merge on extraction.
+        let mut directories = BTreeMap::new();
+        record_directory(&mut directories, &root, "")?;
+        let descendants = &entries[1..];
+        for entry in descendants.iter().filter(|entry| entry.is_directory) {
+            let relative = subtree_relative(&entry.path, &prefix)?;
+            let directory = open_directories(&root, &portable_relative_path(relative), true)?;
+            record_directory(&mut directories, &directory, relative)?;
+            sync_directory(&directory)?;
+        }
+        for entry in descendants.iter().filter(|entry| !entry.is_directory) {
+            let relative = subtree_relative(&entry.path, &prefix)?;
+            let (parent_path, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+            let parent = open_directories(&root, &portable_relative_path(parent_path), false)?;
+            if directories.get(&directory_identity(&parent)?) != Some(&parent_path) {
+                return Err(VaultError::FileError(
+                    "extraction directory changed before the file could be saved".to_string(),
+                ));
             }
+            self.extract_file_in_directory(&entry.path, parent, OsStr::new(name))?;
         }
         sync_directory(&root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestPath;
+
+    #[test]
+    fn each_catalog_directory_requires_a_distinct_filesystem_identity() {
+        let destination = TestPath::directory("extraction-directory-identities");
+        let root = Dir::open_ambient_dir(&destination.path, ambient_authority()).unwrap();
+        std::fs::create_dir(destination.path.join("first")).unwrap();
+        std::fs::create_dir(destination.path.join("second")).unwrap();
+        let first = root.open_dir_nofollow("first").unwrap();
+        let second = root.open_dir_nofollow("second").unwrap();
+        let same_directory = root.open_dir_nofollow("first").unwrap();
+        let mut directories = BTreeMap::new();
+        record_directory(&mut directories, &first, "one").unwrap();
+        record_directory(&mut directories, &second, "two").unwrap();
+        assert!(matches!(
+            record_directory(&mut directories, &same_directory, "three"),
+            Err(VaultError::FileError(_))
+        ));
     }
 }

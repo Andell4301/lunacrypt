@@ -18,7 +18,7 @@ use crate::{
 
 fn metadata_record_offset(volume: &Volume, slot: usize) -> u64 {
     let physical = slot as u64 * volume.metadata_copy_chunks;
-    DATA_AREA_OFFSET + physical * record_size(volume.chunk_size).unwrap()
+    DATA_AREA_OFFSET + physical * record_size(volume.chunk_size, volume.metadata_cipher.id())
 }
 
 #[test]
@@ -89,6 +89,96 @@ fn opening_rejects_damage_to_both_catalog_copy_headers() {
 }
 
 #[test]
+fn a_catalog_read_error_stops_recovery_before_any_repair() {
+    use std::{fs::OpenOptions, sync::Arc};
+
+    for cipher in TEST_CIPHERS {
+        let vault_path = TestPath::file("metadata-copy-read-error");
+        let mut volume = create_test_vault_with_cipher(&vault_path.path, cipher);
+        let write_only = OpenOptions::new()
+            .write(true)
+            .open(&vault_path.path)
+            .unwrap();
+        // Bypass the normal access check to make the record read fail through
+        // the OS while both saved copies are intact.
+        let original = std::mem::replace(&mut volume.file, Arc::new(write_only));
+        let result = volume.load_metadata(true);
+        volume.file = original;
+        assert!(matches!(result, Err(VaultError::FileError(_))));
+        assert!(!volume.load_metadata(false).unwrap().degraded);
+
+        // A concurrent truncation would leave the first copy readable while
+        // the second returns EOF. Recovery must still stop without writing.
+        let truncated_len = metadata_record_offset(&volume, 1);
+        volume.file.set_len(truncated_len).unwrap();
+        assert!(matches!(
+            volume.load_metadata(true),
+            Err(VaultError::FileError(_))
+        ));
+        assert_eq!(volume.file.metadata().unwrap().len(), truncated_len);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cascade_record_key_protection_failures_do_not_allow_metadata_repair() {
+    use std::{path::PathBuf, process::Command};
+
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    use super::read_file_bytes;
+    use crate::CipherId;
+
+    const CHILD_ROOT: &str = "LUNACRYPT_TEST_CASCADE_RECORD_MEMLOCK_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let mut volume = create_test_vault_with_cipher(&root.join("vault.luna"), CipherId::Cascade);
+        let original = read_file_bytes(&volume.file);
+
+        // The vault already holds its layer keys. Prevent new locks only in
+        // this child so the protected key for the next record cannot be made.
+        let previous = getrlimit(Resource::Memlock);
+        setrlimit(
+            Resource::Memlock,
+            Rlimit {
+                current: Some(0),
+                ..previous
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            volume.load_metadata(true),
+            Err(VaultError::SecretKeyProtection(_))
+        ));
+        assert!(matches!(
+            volume.mkdir("new"),
+            Err(VaultError::SecretKeyProtection(_))
+        ));
+        assert_eq!(read_file_bytes(&volume.file), original);
+        std::fs::write(root.join("checked"), []).unwrap();
+        return;
+    }
+
+    let root = TestPath::directory("cascade-record-memlock");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "volume::tests::metadata::cascade_record_key_protection_failures_do_not_allow_metadata_repair",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ROOT, &root.path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && root.path.join("checked").is_file(),
+        "quota child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn a_newer_catalog_with_damaged_contents_cannot_be_replaced_by_an_older_copy() {
     for cipher in TEST_CIPHERS {
         let vault_path = TestPath::file("metadata-newer-body-corrupt");
@@ -122,7 +212,7 @@ fn a_newer_catalog_with_damaged_contents_cannot_be_replaced_by_an_older_copy() {
         // contents while leaving that header intact. Falling back to the old
         // copy could lose saved changes, so opening must fail here.
         let body_offset = metadata_record_offset(&volume, slot)
-            + record_size(volume.chunk_size).unwrap()
+            + record_size(volume.chunk_size, volume.metadata_cipher.id())
             + RECORD_NONCE_LEN as u64
             + 9;
         drop(volume);
@@ -213,7 +303,7 @@ fn damaged_contents_cannot_hide_conflicting_catalog_copies_at_the_same_update_nu
 
     let corrupt_slot = 1;
     let body_offset = metadata_record_offset(&volume, corrupt_slot)
-        + record_size(volume.chunk_size).unwrap()
+        + record_size(volume.chunk_size, volume.metadata_cipher.id())
         + RECORD_NONCE_LEN as u64
         + 11;
     drop(volume);
@@ -243,7 +333,14 @@ fn an_invalid_newer_catalog_cannot_be_replaced_by_an_older_copy() {
     let volume = create_test_vault(&vault_path.path);
     let slot = 0;
     let physical = slot as u64 * volume.metadata_copy_chunks;
-    let aad = metadata_chunk_aad(&volume.container_id, slot, 0, physical, volume.chunk_size);
+    let aad = metadata_chunk_aad(
+        &volume.container_id,
+        slot,
+        0,
+        physical,
+        volume.chunk_size,
+        volume.metadata_cipher.id(),
+    );
     let mut head = read_record(
         &volume.file,
         &volume.metadata_cipher,
@@ -298,7 +395,14 @@ fn a_catalog_header_with_a_valid_tag_but_invalid_fields_is_rejected_without_repa
     let volume = create_test_vault(&vault_path.path);
     let slot = 1;
     let physical = slot as u64 * volume.metadata_copy_chunks;
-    let aad = metadata_chunk_aad(&volume.container_id, slot, 0, physical, volume.chunk_size);
+    let aad = metadata_chunk_aad(
+        &volume.container_id,
+        slot,
+        0,
+        physical,
+        volume.chunk_size,
+        volume.metadata_cipher.id(),
+    );
     let mut head = read_record(
         &volume.file,
         &volume.metadata_cipher,

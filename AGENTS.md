@@ -64,8 +64,8 @@ Escape untrusted terminal text and handle output failures without panicking.
 Test at the narrowest boundary that reproduces the behavior. Follow the
 [test placement guidance](CONTRIBUTING.md#tests) and reuse `src/test_support.rs`
 and `src/volume/tests/support.rs`. Use disposable data and owned temporary
-directories that clean up on exit and panic. Cover both ciphers for shared
-encryption or storage changes.
+directories that clean up on exit and panic. Cover every supported cipher suite
+for shared encryption or storage changes.
 
 For Rust behavior changes, run focused tests while editing, then run the
 applicable checks below:

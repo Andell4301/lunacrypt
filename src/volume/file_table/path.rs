@@ -55,7 +55,7 @@ pub(super) fn portable_key(path: &str) -> PortablePathKey {
     PortablePathKey(normalized)
 }
 
-fn is_windows_reserved(segment: &str) -> bool {
+pub(in crate::volume) fn is_windows_reserved(segment: &str) -> bool {
     // Windows ignores spaces before the extension when recognizing device
     // names (for example, `NUL .txt` still refers to its null device).
     let stem = segment

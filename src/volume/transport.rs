@@ -43,6 +43,7 @@ fn copy_vault_with_header_check<R: Read>(
         fields.chunk_size,
         fields.data_chunk_count,
         fields.metadata_copy_chunks,
+        fields.cipher_id,
     )?;
     drop(opened);
 
@@ -239,6 +240,7 @@ impl Volume {
             self.chunk_size,
             self.data_chunk_count,
             self.metadata_copy_chunks,
+            self.data_cipher.id(),
         )?;
         let metadata = self
             .file
@@ -303,6 +305,7 @@ impl Volume {
     pub fn export_container_to_path(&self, destination: &Path) -> Result<u64, VaultError> {
         let (pending, mut temp_file) = PendingFile::create(destination)?;
         let copied = self.export_container_to_file(&mut temp_file)?;
+        drop(temp_file);
         pending.publish()?;
         Ok(copied)
     }

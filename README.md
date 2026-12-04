@@ -1,7 +1,4 @@
 # LunaCrypt
-
-> **LunaCrypt is still in early development / pre-release.**
-
 [![CI](https://github.com/Andell4301/lunacrypt/actions/workflows/ci.yml/badge.svg)](https://github.com/Andell4301/lunacrypt/actions/workflows/ci.yml)
 
 LunaCrypt stores files and folders inside one encrypted vault file. It's written
@@ -90,7 +87,7 @@ supported platforms. They also reject symbolic links and special files. Run
 | Option | What it does |
 | --- | --- |
 | `--size 1GiB` | Reserves at least this much space for file contents. Required. |
-| `--cipher chacha` | Uses XChaCha20-Poly1305, the default. Use `aes` for AES-256-GCM-SIV. |
+| `--cipher` | Selects `chacha` (XChaCha20-Poly1305, the default), `aes` (AES-256-GCM-SIV), or `cascade` (AES-256-GCM-SIV followed by XChaCha20-Poly1305). |
 | `--chunk-size 64KiB` | Chooses how many bytes each file chunk holds. Defaults to 64 KiB; must be a power of two from 4 KiB to 16 MiB. |
 | `--metadata-capacity 16MiB` | Reserves at least this much space for each catalog copy. The library chooses a capacity if omitted. |
 | `--fill` | Fills the space after the headers with random bytes at creation. This takes more time and avoids the disk-space savings of a sparse file. |
@@ -105,17 +102,20 @@ use powers of 1,000; binary units use powers of 1,024. Fractional sizes such as
 `0.5MiB` are accepted and fractional bytes round up. Units through `EB` and `EiB`
 are supported, subject to the vault's size limits.
 
-For example, to create a vault using AES:
+To create a vault that uses both ciphers, run
 
 ```sh
-lunacrypt create archive.luna --size 2GiB --cipher aes
+lunacrypt create archive.luna --size 2GiB --cipher cascade
 ```
 
-The selected cipher encrypts the headers, catalog, and file contents. The cipher
-choice is stored inside the encrypted header. Opening tries both supported
-ciphers, so you don't have to specify it again. Changing the cipher requires a
-new vault and transferring the files. See [SECURITY.md](SECURITY.md) for the
-usage limits of AES-GCM-SIV.
+The choice applies to both headers, both catalog copies, and all file contents.
+LunaCrypt detects it when opening the vault. The single-cipher choices use
+format 1 and keep the cipher choice private. The cascade takes more CPU time,
+adds 16 bytes per stored chunk, and uses format 2. Anyone who can read the
+version can identify a cascade vault. Opening it requires LunaCrypt 0.2.0 or
+later. To switch an existing vault, create a new one, transfer its contents,
+and run `lunacrypt verify` on the destination. See [SECURITY.md](SECURITY.md)
+for the security assumptions and usage limits.
 
 ## Use the library
 
@@ -152,9 +152,9 @@ fn create_vault(path: &Path, password_bytes: Vec<u8>) -> Result<Volume, VaultErr
 ```
 
 This creates a vault with at least 64 MiB for file contents and 64 KiB chunks.
-`create_container` uses XChaCha20-Poly1305. To choose AES, use
-`create_container_with_options` and set `CreateOptions::cipher` to
-`CipherId::Aes256GcmSiv`.
+`create_container` uses XChaCha20-Poly1305. With
+`create_container_with_options`, set `CreateOptions::cipher` to
+`CipherId::Aes256GcmSiv` for AES or `CipherId::Cascade` for both ciphers.
 
 | What you need | API |
 | --- | --- |
@@ -226,3 +226,4 @@ to be published.
 
 Dependencies keep their own licenses. Their required copyright notices, license
 texts, and other applicable notices must also be kept when distributing them.
+See the bundled [third-party notices](THIRD-PARTY-NOTICES.txt).

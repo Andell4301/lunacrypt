@@ -2,7 +2,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::File,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use cap_std::{
@@ -11,6 +11,8 @@ use cap_std::{
 };
 use getrandom::fill;
 
+#[cfg(windows)]
+use super::windows_paths;
 use crate::errors::VaultError;
 
 /// Keeps a new file under a temporary name until the caller is ready to give it
@@ -20,8 +22,10 @@ use crate::errors::VaultError;
 /// so renaming a parent cannot redirect a later step to another directory.
 pub(super) struct PendingFile {
     parent: Dir,
-    temporary_name: String,
+    temporary_path: PathBuf,
     final_name: OsString,
+    #[cfg(windows)]
+    final_path: PathBuf,
     published: bool,
 }
 
@@ -48,6 +52,15 @@ impl PendingFile {
                 "invalid destination filename".to_string(),
             ));
         }
+        // Resolve both Windows publication paths before creating any temporary
+        // output. The same directory handle stays open until cleanup finishes.
+        #[cfg(windows)]
+        let windows_parent = windows_paths::directory_path(&parent).map_err(|error| {
+            VaultError::from_io("failed to resolve the destination directory", error)
+        })?;
+        #[cfg(windows)]
+        let final_path = windows_paths::child_path(&windows_parent, final_name)
+            .map_err(|error| VaultError::from_io("invalid destination filename", error))?;
         match parent.symlink_metadata(final_name) {
             Ok(_) => return Err(already_exists(final_name)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -59,8 +72,16 @@ impl PendingFile {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        super::macos_permissions::check_file_parent(&parent)?;
         for _ in 0..128 {
             let temporary_name = format!(".lunacrypt-{}.tmp", random_hex_suffix()?);
+            #[cfg(windows)]
+            let temporary_path =
+                windows_paths::child_path(&windows_parent, OsStr::new(&temporary_name))
+                    .map_err(|error| VaultError::from_io("invalid temporary filename", error))?;
+            #[cfg(not(windows))]
+            let temporary_path = PathBuf::from(&temporary_name);
             let mut options = OpenOptions::new();
             options.read(true).write(true).create_new(true);
             #[cfg(unix)]
@@ -70,15 +91,17 @@ impl PendingFile {
             }
             match parent.open_with(&temporary_name, &options) {
                 Ok(file) => {
-                    return Ok((
-                        Self {
-                            parent,
-                            temporary_name,
-                            final_name: final_name.to_os_string(),
-                            published: false,
-                        },
-                        file.into_std(),
-                    ));
+                    let pending = Self {
+                        parent,
+                        temporary_path,
+                        final_name: final_name.to_os_string(),
+                        #[cfg(windows)]
+                        final_path,
+                        published: false,
+                    };
+                    #[cfg(target_os = "macos")]
+                    super::macos_permissions::check_new_output(&file)?;
+                    return Ok((pending, file.into_std()));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
@@ -110,7 +133,7 @@ impl PendingFile {
         ))]
         rustix::fs::renameat_with(
             &self.parent,
-            &self.temporary_name,
+            &self.temporary_path,
             &self.parent,
             &self.final_name,
             rustix::fs::RenameFlags::NOREPLACE,
@@ -129,10 +152,14 @@ impl PendingFile {
             // its temporary name. Creating the final name happens in one step
             // and refuses replacement. Without hard-link support, this fails
             // without creating the target.
-            self.parent
-                .hard_link(&self.temporary_name, &self.parent, &self.final_name)
-                .map_err(|error| self.publication_error(error))?;
-            if let Err(error) = self.parent.remove_file(&self.temporary_name) {
+            #[cfg(windows)]
+            let result = std::fs::hard_link(&self.temporary_path, &self.final_path);
+            #[cfg(not(windows))]
+            let result =
+                self.parent
+                    .hard_link(&self.temporary_path, &self.parent, &self.final_name);
+            result.map_err(|error| self.publication_error(error))?;
+            if let Err(error) = self.remove_temporary() {
                 return Err(VaultError::CommitUncertain(format!(
                     "'{}' was published, but its temporary link could not be removed: {error}",
                     Path::new(&self.final_name).display()
@@ -155,12 +182,19 @@ impl PendingFile {
             VaultError::from_io("failed to publish the new file", error)
         }
     }
+
+    fn remove_temporary(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        return std::fs::remove_file(&self.temporary_path);
+        #[cfg(not(windows))]
+        self.parent.remove_file(&self.temporary_path)
+    }
 }
 
 impl Drop for PendingFile {
     fn drop(&mut self) {
         if !self.published {
-            let _ = self.parent.remove_file(&self.temporary_name);
+            let _ = self.remove_temporary();
         }
     }
 }

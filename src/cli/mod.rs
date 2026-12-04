@@ -78,6 +78,8 @@ enum CipherChoice {
     XChaCha20Poly1305,
     #[value(name = "aes", alias = "aes-256-gcm-siv", help = "AES-256-GCM-SIV")]
     Aes256GcmSiv,
+    #[value(help = "AES-256-GCM-SIV followed by XChaCha20-Poly1305 (format 2)")]
+    Cascade,
 }
 
 impl From<CipherChoice> for CipherId {
@@ -85,6 +87,7 @@ impl From<CipherChoice> for CipherId {
         match cipher {
             CipherChoice::XChaCha20Poly1305 => Self::XChaCha20Poly1305,
             CipherChoice::Aes256GcmSiv => Self::Aes256GcmSiv,
+            CipherChoice::Cascade => Self::Cascade,
         }
     }
 }

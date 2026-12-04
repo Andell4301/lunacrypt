@@ -12,6 +12,8 @@ use crate::errors::VaultError;
 mod codec;
 mod path;
 
+#[cfg(windows)]
+pub(super) use path::is_windows_reserved;
 use path::{PortablePathKey, parent_path, portable_key};
 pub use path::{normalize_path, validate_path};
 

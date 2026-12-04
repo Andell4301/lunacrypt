@@ -3,23 +3,18 @@ use std::fs::File;
 use zeroize::Zeroizing;
 
 use crate::{
-    cipher::{Cipher, NONCE_STORAGE_SIZE, TAG_SIZE},
+    cipher::{Cipher, CipherId, NONCE_STORAGE_SIZE},
     errors::VaultError,
     header::{CONTAINER_ID_LEN, DATA_AREA_OFFSET},
     io::{read_exact_at, write_all_at},
 };
 
 pub(super) const RECORD_NONCE_LEN: usize = NONCE_STORAGE_SIZE;
-pub(super) const RECORD_TAG_LEN: usize = TAG_SIZE;
-const DATA_AAD_DOMAIN: &[u8] = b"lunacrypt-v1-file-data-record";
-const METADATA_AAD_DOMAIN: &[u8] = b"lunacrypt-v1-metadata-record";
 
 /// Size of one stored chunk, including its nonce and authentication tag.
 /// This complete bundle is called a record.
-pub(super) fn record_size(chunk_size: u32) -> Result<u64, VaultError> {
-    u64::from(chunk_size)
-        .checked_add((RECORD_NONCE_LEN + RECORD_TAG_LEN) as u64)
-        .ok_or_else(|| VaultError::corrupt("record size overflow"))
+pub(super) fn record_size(chunk_size: u32, cipher: CipherId) -> u64 {
+    u64::from(chunk_size) + (RECORD_NONCE_LEN + cipher.tag_size()) as u64
 }
 
 /// Total vault-file size: both headers plus all stored chunks.
@@ -27,11 +22,12 @@ pub(super) fn record_size(chunk_size: u32) -> Result<u64, VaultError> {
 pub(super) fn expected_file_len(
     total_physical_chunks: u64,
     chunk_size: u32,
+    cipher: CipherId,
 ) -> Result<u64, VaultError> {
     DATA_AREA_OFFSET
         .checked_add(
             total_physical_chunks
-                .checked_mul(record_size(chunk_size)?)
+                .checked_mul(record_size(chunk_size, cipher))
                 .ok_or_else(|| VaultError::corrupt("vault length overflow"))?,
         )
         .ok_or_else(|| VaultError::corrupt("vault length overflow"))
@@ -39,11 +35,15 @@ pub(super) fn expected_file_len(
 
 /// Byte offset where a stored chunk begins in the vault file.
 /// Chunk numbers start at zero after the two headers and include catalog chunks.
-pub(super) fn record_offset(physical_chunk: u64, chunk_size: u32) -> Result<u64, VaultError> {
+pub(super) fn record_offset(
+    physical_chunk: u64,
+    chunk_size: u32,
+    cipher: CipherId,
+) -> Result<u64, VaultError> {
     DATA_AREA_OFFSET
         .checked_add(
             physical_chunk
-                .checked_mul(record_size(chunk_size)?)
+                .checked_mul(record_size(chunk_size, cipher))
                 .ok_or_else(|| VaultError::corrupt("chunk offset overflow"))?,
         )
         .ok_or_else(|| VaultError::corrupt("chunk offset overflow"))
@@ -63,10 +63,14 @@ pub(super) fn data_chunk_aad(
     logical_chunk: u64,
     physical_chunk: u64,
     chunk_size: u32,
+    cipher: CipherId,
 ) -> Vec<u8> {
-    let mut aad =
-        Vec::with_capacity(DATA_AAD_DOMAIN.len() + CONTAINER_ID_LEN + file_id.len() + 8 + 8 + 4);
-    aad.extend_from_slice(DATA_AAD_DOMAIN);
+    let domain: &[u8] = match cipher {
+        CipherId::XChaCha20Poly1305 | CipherId::Aes256GcmSiv => b"lunacrypt-v1-file-data-record",
+        CipherId::Cascade => b"lunacrypt-v2-cascade-file-data-record",
+    };
+    let mut aad = Vec::with_capacity(domain.len() + CONTAINER_ID_LEN + file_id.len() + 8 + 8 + 4);
+    aad.extend_from_slice(domain);
     aad.extend_from_slice(container_id);
     aad.extend_from_slice(file_id);
     aad.extend_from_slice(&logical_chunk.to_be_bytes());
@@ -86,9 +90,14 @@ pub(super) fn metadata_chunk_aad(
     logical_chunk: u64,
     physical_chunk: u64,
     chunk_size: u32,
+    cipher: CipherId,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(METADATA_AAD_DOMAIN.len() + CONTAINER_ID_LEN + 1 + 8 + 8 + 4);
-    aad.extend_from_slice(METADATA_AAD_DOMAIN);
+    let domain: &[u8] = match cipher {
+        CipherId::XChaCha20Poly1305 | CipherId::Aes256GcmSiv => b"lunacrypt-v1-metadata-record",
+        CipherId::Cascade => b"lunacrypt-v2-cascade-metadata-record",
+    };
+    let mut aad = Vec::with_capacity(domain.len() + CONTAINER_ID_LEN + 1 + 8 + 8 + 4);
+    aad.extend_from_slice(domain);
     aad.extend_from_slice(container_id);
     aad.push(copy_slot as u8); // Which of the two catalog copies.
     aad.extend_from_slice(&logical_chunk.to_be_bytes());
@@ -107,25 +116,35 @@ fn record_aad(context: &[u8], nonce: &[u8]) -> Vec<u8> {
     aad
 }
 
-/// Encrypts one full chunk and writes its nonce, encrypted bytes, and tag.
-/// The caller must pad a partial chunk before passing it here.
-pub(super) fn write_record(
-    file: &File,
+pub(super) struct SealedRecord {
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+impl SealedRecord {
+    pub(super) fn write_to(self, file: &File) -> Result<(), VaultError> {
+        write_all_at(file, &self.bytes, self.offset)
+    }
+}
+
+/// Seals a padded chunk and checks its offset before any part of it is written.
+pub(super) fn seal_record(
     cipher: &Cipher,
     chunk_size: u32,
     physical_chunk: u64,
     aad: &[u8],
     plaintext: &[u8],
-) -> Result<(), VaultError> {
+) -> Result<SealedRecord, VaultError> {
     if plaintext.len() != chunk_size as usize {
         return Err(VaultError::CryptoError(
             "record plaintext has the wrong length".to_string(),
         ));
     }
+    let offset = record_offset(physical_chunk, chunk_size, cipher.id())?;
     let nonce = cipher.generate_nonce()?;
     let aad = record_aad(aad, &nonce);
     let encrypted = cipher.encrypt(&nonce[..cipher.nonce_size()], &aad, plaintext)?;
-    if encrypted.len() != chunk_size as usize + RECORD_TAG_LEN {
+    if encrypted.len() != chunk_size as usize + cipher.id().tag_size() {
         return Err(VaultError::CryptoError(
             "record cipher returned an unexpected length".to_string(),
         ));
@@ -134,10 +153,25 @@ pub(super) fn write_record(
     let mut record = vec![0u8; RECORD_NONCE_LEN + encrypted.len()];
     record[..nonce.len()].copy_from_slice(&nonce);
     record[RECORD_NONCE_LEN..].copy_from_slice(&encrypted);
-    write_all_at(file, &record, record_offset(physical_chunk, chunk_size)?)
+    Ok(SealedRecord {
+        offset,
+        bytes: record,
+    })
 }
 
-/// Reads a stored chunk and checks its expected context and authentication tag.
+/// Encrypts one padded chunk and writes its nonce, ciphertext, and tags together.
+pub(super) fn write_record(
+    file: &File,
+    cipher: &Cipher,
+    chunk_size: u32,
+    physical_chunk: u64,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(), VaultError> {
+    seal_record(cipher, chunk_size, physical_chunk, aad, plaintext)?.write_to(file)
+}
+
+/// Reads a stored chunk and checks its expected context and authentication tags.
 /// The returned plaintext is wiped when dropped.
 pub(super) fn read_record(
     file: &File,
@@ -146,15 +180,13 @@ pub(super) fn read_record(
     physical_chunk: u64,
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let record_len = RECORD_NONCE_LEN
-        .checked_add(chunk_size as usize)
-        .and_then(|value| value.checked_add(RECORD_TAG_LEN))
-        .ok_or_else(|| VaultError::corrupt("record length overflow"))?;
+    let record_len = usize::try_from(record_size(chunk_size, cipher.id()))
+        .map_err(|_| VaultError::corrupt("record length overflow"))?;
     let mut record = vec![0u8; record_len];
     read_exact_at(
         file,
         record.as_mut_slice(),
-        record_offset(physical_chunk, chunk_size)?,
+        record_offset(physical_chunk, chunk_size, cipher.id())?,
     )?;
 
     let nonce_len = cipher.nonce_size();
@@ -163,7 +195,10 @@ pub(super) fn read_record(
     // separate buffer that is wiped on failure or when the returned value is dropped.
     let plaintext = cipher
         .decrypt(&record[..nonce_len], &aad, &record[RECORD_NONCE_LEN..])
-        .map_err(|_| VaultError::corrupt("record authentication failed"))?;
+        .map_err(|error| match error {
+            VaultError::CryptoError(_) => VaultError::corrupt("record authentication failed"),
+            other => other,
+        })?;
     if plaintext.len() != chunk_size as usize {
         return Err(VaultError::corrupt("decrypted record has the wrong length"));
     }
@@ -182,16 +217,22 @@ mod tests {
     fn written_chunks_can_be_read_back() {
         let path = TestPath::file("record-read-back");
         let file = path.create_file();
-        file.set_len(expected_file_len(2, 4096).unwrap()).unwrap();
         for id in TEST_CIPHERS {
+            file.set_len(expected_file_len(2, 4096, id).unwrap())
+                .unwrap();
             let mut key = SecretKey::zeroed().unwrap();
             key.expose_secret_mut().fill(7);
-            let cipher = Cipher::new(id, key);
-            let aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 0, 4096);
+            let cipher = Cipher::new(id, key).unwrap();
+            let aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 0, 4096, id);
             let plaintext = [3u8; 4096];
             write_record(&file, &cipher, 4096, 0, &aad, &plaintext).unwrap();
             let mut stored_nonce = [0u8; RECORD_NONCE_LEN];
-            read_exact_at(&file, &mut stored_nonce, record_offset(0, 4096).unwrap()).unwrap();
+            read_exact_at(
+                &file,
+                &mut stored_nonce,
+                record_offset(0, 4096, id).unwrap(),
+            )
+            .unwrap();
             assert_ne!(stored_nonce[12..], [0u8; 12]);
             assert_eq!(
                 read_record(&file, &cipher, 4096, 0, &aad)
@@ -207,16 +248,17 @@ mod tests {
     fn reading_rejects_a_wrong_expected_chunk_position() {
         let path = TestPath::file("record-position");
         let file = path.create_file();
-        file.set_len(expected_file_len(2, 4096).unwrap()).unwrap();
         for id in TEST_CIPHERS {
+            file.set_len(expected_file_len(2, 4096, id).unwrap())
+                .unwrap();
             let mut key = SecretKey::zeroed().unwrap();
             key.expose_secret_mut().fill(7);
-            let cipher = Cipher::new(id, key);
-            let aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 0, 4096);
+            let cipher = Cipher::new(id, key).unwrap();
+            let aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 0, 4096, id);
             let plaintext = [3u8; 4096];
             write_record(&file, &cipher, 4096, 0, &aad, &plaintext).unwrap();
 
-            let wrong_position_aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 1, 4096);
+            let wrong_position_aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 1, 4096, id);
             assert!(read_record(&file, &cipher, 4096, 0, &wrong_position_aad).is_err());
         }
         drop(file);
@@ -226,12 +268,13 @@ mod tests {
     fn reading_rejects_changes_to_stored_nonce_bytes() {
         let path = TestPath::file("record-nonce");
         let file = path.create_file();
-        file.set_len(expected_file_len(2, 4096).unwrap()).unwrap();
         for id in TEST_CIPHERS {
+            file.set_len(expected_file_len(2, 4096, id).unwrap())
+                .unwrap();
             let mut key = SecretKey::zeroed().unwrap();
             key.expose_secret_mut().fill(7);
-            let cipher = Cipher::new(id, key);
-            let aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 0, 4096);
+            let cipher = Cipher::new(id, key).unwrap();
+            let aad = data_chunk_aad(&[1u8; 16], &[2u8; 16], 0, 0, 4096, id);
             let plaintext = [3u8; 4096];
             write_record(&file, &cipher, 4096, 0, &aad, &plaintext).unwrap();
 
@@ -243,7 +286,7 @@ mod tests {
                 indices.push(RECORD_NONCE_LEN - 1);
             }
             for index in indices {
-                let offset = record_offset(0, 4096).unwrap() + index as u64;
+                let offset = record_offset(0, 4096, id).unwrap() + index as u64;
                 let mut byte = [0u8];
                 read_exact_at(&file, &mut byte, offset).unwrap();
                 byte[0] ^= 1;

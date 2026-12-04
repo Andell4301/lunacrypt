@@ -13,7 +13,7 @@ use crate::{
 
 fn first_file_data_record_offset(volume: &Volume) -> u64 {
     let physical = volume.metadata_copy_chunks * METADATA_COPY_COUNT as u64;
-    DATA_AREA_OFFSET + physical * record_size(volume.chunk_size).unwrap()
+    DATA_AREA_OFFSET + physical * record_size(volume.chunk_size, volume.data_cipher.id())
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn creation_can_fill_unused_storage_with_random_bytes() {
         )
         .unwrap();
         let offset = first_file_data_record_offset(&volume);
-        let length = record_size(volume.chunk_size).unwrap() as usize;
+        let length = record_size(volume.chunk_size, volume.data_cipher.id()) as usize;
         drop(volume);
 
         let mut file = OpenOptions::new()

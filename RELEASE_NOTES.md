@@ -1,29 +1,48 @@
-# LunaCrypt 0.1.4
+# LunaCrypt 0.2.0
 
-This patch release improves vault key handling, file locking, directory imports,
-and preview reads.
+This release adds an optional cipher cascade for new vaults and includes
+security fixes for existing vaults.
+
+## Cipher cascade
+
+- Use `lunacrypt create archive.luna --size 2GiB --cipher cascade`, or set
+  `CreateOptions::cipher` to `CipherId::Cascade` in the library.
+- Both headers, both catalog copies, and file contents use AES-256-GCM-SIV
+  followed by XChaCha20-Poly1305. This uses more CPU time and adds 16 bytes
+  per stored chunk compared with either single-cipher option.
+- The cascade creates a format 2 vault. The public version identifies the suite.
+  Note that the key schedule and file-format integration have not had independent review.
 
 ## Security fixes
 
-- Encrypt and decrypt vault header payloads in locked memory for both ciphers.
-  On Linux that memory is also excluded from ordinary core dumps.
-- Coordinate vault file locks across sessions in the same process, including
-  when an application supplies duplicate file handles.
-- Stream local directory entries so traversal memory scales with depth.
-- Wipe the entire caller buffer when an exact preview read fails, including
-  when it reaches the end of the file early.
+- On macOS, LunaCrypt checks output permissions before writing a vault or
+  extracting plaintext to a path. Use a destination that enforces
+  file ownership and gives new files owner-only access.
+- On Windows, files created, published, or cleaned up on a network share use
+  the share named by the open directory handle. Directory imports also list
+  entries on that share.
+- Tree extraction checks for destination directory aliases, including Windows
+  short names, before publishing any files.
+- Header recovery stops if the supplied password decrypts a malformed older
+  header and the vault's master key authenticates that copy. A stale header
+  from an interrupted password change can still be repaired with the new password.
+- Locking or unlocking a vault on a slow filesystem allows other vaults in
+  the same process to open and close independently. Opening a vault requires
+  the filesystem to supply a file identifier for coordinating those locks.
 
 ## Compatibility and upgrading
 
 - Building from source requires Rust 1.87 or newer. Downloaded executables run
   without Rust.
-- Existing vaults open directly in 0.1.4. Header processing uses one additional
-  locked memory page while it runs.
-- Directory imports visit entries in filesystem order. Applications using
-  external file handles should open a fresh handle in each process and leave
-  locking to LunaCrypt.
-- CLI users should replace their executable with the 0.1.4 download. Source
-  builds should use `--locked` to select this release's dependency versions.
+- Existing vaults and new single-cipher vaults use format 1. The default is
+  XChaCha20-Poly1305. A cascade vault requires LunaCrypt 0.2.0 or later.
+  To migrate, create a new vault, transfer the contents, and verify it.
+- Code that exhaustively matches `CipherId` must handle the new `Cascade`
+  variant. Opening a vault still detects the suite automatically.
+- A cryptographic failure while preparing the first catalog commit record
+  returns the underlying error. The volume must still be reopened. A failed
+  write of that record or a failure updating the second copy can return
+  `CommitUncertain`.
 - Library users should update LunaCrypt and their application's `Cargo.lock`.
   LunaCrypt's lockfile does not control dependency versions in consuming
   applications.

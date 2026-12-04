@@ -1,4 +1,4 @@
-use std::{fs::File, io::ErrorKind};
+use std::{fs::File, io};
 
 use crate::VaultError;
 
@@ -34,14 +34,22 @@ pub(crate) fn read_exact_at(
 
     while !buffer.is_empty() {
         match read_at(file, buffer, offset) {
-            Ok(0) => return Err(VaultError::corrupt("vault is truncated")),
+            Ok(0) => {
+                // A short positioned read leaves recovery without the bytes it
+                // needs to verify the saved copy. Treat it like any other I/O
+                // failure so recovery cannot overwrite the unread copy.
+                return Err(VaultError::from_io(
+                    "failed to read the vault",
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "vault is truncated"),
+                ));
+            }
             Ok(read) => {
                 offset = offset
                     .checked_add(read as u64)
                     .ok_or_else(|| VaultError::corrupt("read offset overflow"))?;
                 buffer = &mut buffer[read..];
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(VaultError::from_io("failed to read the vault", error)),
         }
     }
@@ -69,7 +77,7 @@ pub(crate) fn write_all_at(
             Ok(0) => {
                 return Err(VaultError::from_io(
                     "failed to write the vault",
-                    std::io::Error::from(ErrorKind::WriteZero),
+                    io::Error::from(io::ErrorKind::WriteZero),
                 ));
             }
             Ok(written) => {
@@ -78,7 +86,7 @@ pub(crate) fn write_all_at(
                     .ok_or_else(|| VaultError::corrupt("write offset overflow"))?;
                 buffer = &buffer[written..];
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(VaultError::from_io("failed to write the vault", error)),
         }
     }

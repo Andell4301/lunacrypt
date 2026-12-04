@@ -26,6 +26,7 @@ impl Volume {
             logical_chunk,
             physical,
             self.chunk_size,
+            self.data_cipher.id(),
         );
         write_record(
             &self.file,

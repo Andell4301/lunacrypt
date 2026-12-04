@@ -6,6 +6,7 @@ use support::{
 
 use crate::test_support::{TEST_CIPHERS, TestPath, password};
 
+mod compatibility;
 mod creation;
 mod data;
 mod extraction;

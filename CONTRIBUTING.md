@@ -28,8 +28,8 @@ Keep small tests beside the code they test. Tests that involve several parts of
 the volume belong in `src/volume/tests/`; tests that run the CLI executable belong
 in `tests/cli.rs`. Reuse `src/test_support.rs` and `src/volume/tests/support.rs`
 for passwords, cipher choices, and temporary files. Temporary data should be
-cleaned up even when a test fails. Test both ciphers when changing shared
-encryption or storage behavior.
+cleaned up even when a test fails. Exercise every supported cipher suite when
+changing shared encryption or storage behavior.
 
 Two test threads limit how many keys need locked memory at once. If the OS's
 locked-memory limit is too low, report that problem; don't remove key protection

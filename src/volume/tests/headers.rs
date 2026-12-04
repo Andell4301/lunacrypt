@@ -3,26 +3,44 @@ use super::{
     read_file_bytes,
 };
 use crate::{
-    VaultError, Volume,
-    header::{HEADER_SLOT_SIZE, build_slot, write_slot},
+    CipherId, VaultError, Volume,
+    header::{HEADER_SLOT_COUNT, HEADER_SLOT_SIZE, build_slot, write_slot},
+    io::read_exact_at,
     kdf::KdfParams,
 };
 
+fn assert_header_format_version(volume: &Volume, expected: [u8; 2]) {
+    for slot in 0..HEADER_SLOT_COUNT {
+        let mut version = [0; 2];
+        let offset = (slot * HEADER_SLOT_SIZE + 8) as u64;
+        read_exact_at(&volume.file, &mut version, offset).unwrap();
+        assert_eq!(version, expected, "header slot {slot}");
+    }
+}
+
 #[test]
 fn password_changes_keep_file_contents_even_if_only_one_header_copy_is_updated() {
-    for cipher in TEST_CIPHERS {
+    for (cipher, version) in [
+        (CipherId::XChaCha20Poly1305, [0, 1]),
+        (CipherId::Aes256GcmSiv, [0, 1]),
+        (CipherId::Cascade, [0, 2]),
+    ] {
         let vault_path = TestPath::file("password-change");
         let mut volume = create_test_vault_with_cipher(&vault_path.path, cipher);
         volume.add_file("secret.txt", b"secret").unwrap();
+        assert_header_format_version(&volume, version);
+        drop(volume);
+
+        let original_password = password(b"test password");
+        let mut volume = Volume::open_container(&vault_path.path, &original_password).unwrap();
+        assert_header_format_version(&volume, version);
         let new_password = password(b"new test password");
         volume
             .change_password_with_kdf(&new_password, KdfParams::for_tests())
             .unwrap();
+        assert_header_format_version(&volume, version);
         drop(volume);
-        assert!(
-            Volume::open_container_read_only(&vault_path.path, &password(b"test password"))
-                .is_err()
-        );
+        assert!(Volume::open_container_read_only(&vault_path.path, &original_password).is_err());
         let reopened = Volume::open_container(&vault_path.path, &new_password).unwrap();
         assert_eq!(reopened.info().unwrap().cipher, cipher);
         assert_eq!(
@@ -46,8 +64,14 @@ fn password_changes_keep_file_contents_even_if_only_one_header_copy_is_updated()
         drop(reopened); // Simulate stopping after only one header copy was updated.
 
         assert!(Volume::open_container_read_only(&vault_path.path, &new_password).is_err());
+        let degraded = Volume::open_container_read_only(&vault_path.path, &third_password).unwrap();
+        assert!(degraded.info().unwrap().redundancy_degraded);
+        drop(degraded);
         let recovered = Volume::open_container(&vault_path.path, &third_password).unwrap();
-        assert_eq!(recovered.info().unwrap().cipher, cipher);
+        let info = recovered.info().unwrap();
+        assert_eq!(info.cipher, cipher);
+        assert!(!info.redundancy_degraded);
+        assert_header_format_version(&recovered, version);
         assert_eq!(
             recovered.extract_file("secret.txt").unwrap().as_slice(),
             b"secret"

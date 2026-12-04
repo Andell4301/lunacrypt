@@ -13,6 +13,8 @@ fn saving_a_temporary_file_does_not_replace_a_destination_created_in_the_meantim
     std::fs::write(&target, b"keep me").unwrap();
     assert!(pending.publish().is_err());
     assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+    // Windows can defer unlinking a temporary file until its last handle closes.
+    drop(file);
     assert_eq!(std::fs::read_dir(&directory.path).unwrap().count(), 1);
 }
 

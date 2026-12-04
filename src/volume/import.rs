@@ -1,9 +1,13 @@
+#[cfg(windows)]
+use std::fs::ReadDir;
 use std::{collections::BTreeSet, ffi::OsStr, io, path::Path};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+#[cfg(not(windows))]
+use cap_std::fs::ReadDir;
 use cap_std::{
     ambient_authority,
-    fs::{Dir, OpenOptions, ReadDir},
+    fs::{Dir, OpenOptions},
 };
 
 use super::{
@@ -212,9 +216,11 @@ struct DirectoryEntries {
 
 impl DirectoryEntries {
     fn open(directory: Dir, path: &Path) -> Result<Self, VaultError> {
-        let entries = directory
-            .entries()
-            .map_err(|error| directory_read_error(path, error))?;
+        #[cfg(windows)]
+        let entries = super::windows_paths::directory_path(&directory).and_then(std::fs::read_dir);
+        #[cfg(not(windows))]
+        let entries = directory.entries();
+        let entries = entries.map_err(|error| directory_read_error(path, error))?;
         Ok(Self { directory, entries })
     }
 }

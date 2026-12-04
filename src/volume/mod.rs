@@ -9,11 +9,14 @@ mod allocator;
 mod chunk_io;
 mod content;
 mod extraction;
+mod file_identity;
 mod file_lock;
 mod file_table;
 mod geometry;
 mod import;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod macos_permissions;
 mod metadata;
 mod operations;
 mod password;
@@ -22,6 +25,8 @@ mod persistence;
 mod reader;
 mod transport;
 mod types;
+#[cfg(windows)]
+mod windows_paths;
 
 #[cfg(test)]
 mod tests;
@@ -67,6 +72,7 @@ use crate::{
 /// Several read-only volumes can share a file lock. A writable volume needs the
 /// vault to itself, so another writer can't change the catalog or reuse chunks
 /// while we're working with them. Other applications must respect these locks too.
+/// The filesystem must identify the backing file consistently across handles.
 /// Each process using the vault must open its own file handle.
 /// Before reporting success, the library waits for the operating system to save
 /// changes to storage. Trying to change a read-only volume returns

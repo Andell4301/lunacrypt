@@ -6,7 +6,7 @@ use std::{
 
 use super::{TestPath, password, read_file_bytes};
 use crate::{
-    CreateOptions, MIN_METADATA_CAPACITY, VaultError, VaultLocation, Volume,
+    CipherId, CreateOptions, MIN_METADATA_CAPACITY, VaultError, VaultLocation, Volume,
     header::{DATA_AREA_OFFSET, HeaderPayload, build_pair},
     kdf::KdfParams,
     volume::chunk_io::{RECORD_NONCE_LEN, record_offset},
@@ -22,6 +22,15 @@ fn vault_export_and_import_preserve_file_contents_and_the_chosen_cipher() {
         volume.add_file("media.bin", &data).unwrap();
         let mut exported = Vec::new();
         volume.export_container_to_writer(&mut exported).unwrap();
+        let overhead = match cipher {
+            CipherId::XChaCha20Poly1305 | CipherId::Aes256GcmSiv => 40,
+            CipherId::Cascade => 56,
+        };
+        let record_count = 2 * volume.metadata_copy_chunks + volume.data_chunk_count;
+        assert_eq!(
+            exported.len() as u64,
+            DATA_AREA_OFFSET + record_count * (u64::from(volume.chunk_size) + overhead),
+        );
         drop(volume);
 
         let imported = Volume::import_container_from_reader(
@@ -203,8 +212,10 @@ fn failed_vault_imports_leave_no_destination_or_temporary_files() {
     let second_physical = volume
         .physical_chunk_for_data_chunk(entry.start_chunk + 1)
         .unwrap();
-    let corrupt_offset =
-        record_offset(second_physical, volume.chunk_size).unwrap() as usize + RECORD_NONCE_LEN + 7;
+    let corrupt_offset = record_offset(second_physical, volume.chunk_size, volume.data_cipher.id())
+        .unwrap() as usize
+        + RECORD_NONCE_LEN
+        + 7;
     let mut tampered = container;
     tampered[corrupt_offset] ^= 0x80;
 

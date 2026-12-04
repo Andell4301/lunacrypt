@@ -178,9 +178,12 @@ fn creating_and_opening_vaults_fail_when_key_memory_cannot_be_locked() {
     // a typo in the test name could run zero tests and still report success.
     std::fs::remove_file(fixture.path.join("child-completed")).unwrap();
     assert_eq!(getrlimit(Resource::Memlock), before);
-    // Only the two original vaults should remain. Their bytes must be unchanged,
+    // Only the original vaults should remain. Their bytes must be unchanged,
     // and opening them again checks that they are still usable.
-    assert_eq!(std::fs::read_dir(&fixture.path).unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read_dir(&fixture.path).unwrap().count(),
+        TEST_CIPHERS.len()
+    );
     for (index, bytes) in original_bytes.iter().enumerate() {
         let path = fixture.path.join(format!("existing-{index}"));
         assert_eq!(&std::fs::read(&path).unwrap(), bytes);

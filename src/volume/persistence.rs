@@ -44,23 +44,6 @@ struct MetadataSelection {
 fn select_metadata(
     states: &[MetadataCopyState; METADATA_COPY_COUNT],
 ) -> Result<MetadataSelection, VaultError> {
-    // A read can fail because of a storage problem, even if the saved copy is
-    // perfectly valid. So we stop here: overwriting it as a repair could
-    // destroy a copy we simply weren't able to read.
-    if let Some(error) = states.iter().find_map(|state| match state {
-        MetadataCopyState::Unreadable(error)
-        | MetadataCopyState::AuthenticatedInvalid { error, .. }
-            if matches!(error, VaultError::FileError(_)) =>
-        {
-            Some(error)
-        }
-        _ => None,
-    }) {
-        return Err(VaultError::FileError(format!(
-            "failed to read a metadata copy: {error}"
-        )));
-    }
-
     if let Some(error) = states.iter().find_map(|state| match state {
         MetadataCopyState::AuthenticatedInvalid {
             generation: None,
@@ -163,7 +146,7 @@ fn select_metadata(
 
 impl Volume {
     pub(super) fn load_metadata(&mut self, repair: bool) -> Result<LoadedMetadata, VaultError> {
-        let states = std::array::from_fn(|slot| {
+        let read = |slot| {
             read_copy(
                 &self.file,
                 &self.metadata_cipher,
@@ -172,7 +155,14 @@ impl Volume {
                 self.metadata_copy_chunks,
                 slot,
             )
-        });
+            .map_err(|error| match error {
+                VaultError::FileError(_) => {
+                    VaultError::FileError(format!("failed to read a metadata copy: {error}"))
+                }
+                other => other,
+            })
+        };
+        let states = [read(0)?, read(1)?];
 
         let MetadataSelection {
             generation: newest_generation,
@@ -226,11 +216,13 @@ impl Volume {
                         newest_generation,
                         &prepared,
                     )
-                    .map_err(|failure| {
-                        VaultError::FileError(format!(
-                            "failed to repair metadata copy {slot}: {}",
-                            failure.error
-                        ))
+                    .map_err(|failure| match failure.error {
+                        error @ (VaultError::KdfError(_) | VaultError::SecretKeyProtection(_)) => {
+                            error
+                        }
+                        error => VaultError::FileError(format!(
+                            "failed to repair metadata copy {slot}: {error}"
+                        )),
                     })?;
                 }
             }
@@ -313,10 +305,14 @@ impl Volume {
                 failure.error
             ));
             return Err(match failure.phase {
-                SnapshotWritePhase::BeforeHead => VaultError::FileError(format!(
-                    "metadata update did not publish, but redundancy may be degraded: {}",
-                    failure.error
-                )),
+                SnapshotWritePhase::BeforeHead => match failure.error {
+                    error @ (VaultError::CryptoError(_)
+                    | VaultError::KdfError(_)
+                    | VaultError::SecretKeyProtection(_)) => error,
+                    error => VaultError::FileError(format!(
+                        "metadata update did not publish, but redundancy may be degraded: {error}"
+                    )),
+                },
                 SnapshotWritePhase::PublishingHead => VaultError::CommitUncertain(format!(
                     "metadata commit record for copy {first} could not be confirmed: {}",
                     failure.error
@@ -429,26 +425,10 @@ mod tests {
     }
 
     #[test]
-    fn catalog_read_errors_stop_recovery_but_failed_authentication_allows_repair() {
-        for damaged in [
-            MetadataCopyState::Unreadable(VaultError::FileError("test read failure".to_string())),
-            MetadataCopyState::AuthenticatedInvalid {
-                generation: Some(6),
-                digest: [1; 32],
-                error: VaultError::FileError("test body read failure".to_string()),
-            },
-        ] {
-            assert!(matches!(
-                select_metadata(&[valid(0, 7, 1), damaged]),
-                Err(VaultError::FileError(_))
-            ));
-        }
-
+    fn catalog_failed_authentication_allows_repair() {
         let selected = select_metadata(&[
             valid(0, 7, 1),
-            MetadataCopyState::Unreadable(VaultError::CryptoError(
-                "test authentication failure".to_string(),
-            )),
+            MetadataCopyState::Unreadable(VaultError::corrupt("test authentication failure")),
         ])
         .unwrap();
         assert_eq!(selected.healthy_slots, [true, false]);

@@ -39,7 +39,7 @@ fn verification_rejects_a_file_chunk_copied_to_a_different_position() {
         volume.add_file("two.bin", &vec![9u8; 8192]).unwrap();
         let entry = volume.catalog.find("two.bin").unwrap().clone();
         let data_start = volume.metadata_copy_chunks * 2;
-        let record_len = record_size(volume.chunk_size).unwrap();
+        let record_len = record_size(volume.chunk_size, cipher);
         let first_offset = DATA_AREA_OFFSET + (data_start + entry.start_chunk) * record_len;
         let second_offset = first_offset + record_len;
         drop(volume);
@@ -87,6 +87,7 @@ fn all_read_methods_reject_nonzero_file_padding_even_with_a_valid_tag() {
             logical,
             physical,
             volume.chunk_size,
+            cipher,
         );
         let mut plaintext = vec![0u8; volume.chunk_size as usize];
         plaintext[0] = 0x5a;

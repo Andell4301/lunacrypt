@@ -11,8 +11,10 @@ fn failed_file_authentication_leaves_no_output_or_temporary_files() {
     let second_physical = volume
         .physical_chunk_for_data_chunk(entry.start_chunk + 1)
         .unwrap();
-    let corrupt_offset =
-        record_offset(second_physical, volume.chunk_size).unwrap() + RECORD_NONCE_LEN as u64 + 17;
+    let corrupt_offset = record_offset(second_physical, volume.chunk_size, volume.data_cipher.id())
+        .unwrap()
+        + RECORD_NONCE_LEN as u64
+        + 17;
     flip_byte_in_file(&volume.file, corrupt_offset);
 
     let target = destination.path.join("plaintext.bin");
@@ -45,8 +47,10 @@ fn folder_extraction_checks_all_files_before_changing_the_destination() {
     let second_physical = volume
         .physical_chunk_for_data_chunk(entry.start_chunk + 1)
         .unwrap();
-    let corrupt_offset =
-        record_offset(second_physical, volume.chunk_size).unwrap() + RECORD_NONCE_LEN as u64 + 19;
+    let corrupt_offset = record_offset(second_physical, volume.chunk_size, volume.data_cipher.id())
+        .unwrap()
+        + RECORD_NONCE_LEN as u64
+        + 19;
     flip_byte_in_file(&volume.file, corrupt_offset);
 
     let destination = destination_parent.path.join("tree-output");
@@ -80,6 +84,42 @@ fn extracted_files_are_accessible_only_to_the_current_user() {
     assert_eq!(mode & 0o077, 0);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn extraction_refuses_inheritable_acl_grants_before_creating_output() {
+    let vault_path = TestPath::file("extract-acl");
+    let destination = TestPath::directory("extract-acl-destination");
+    let mut volume = create_test_vault(&vault_path.path);
+    volume.add_file("tree/file", b"fixture").unwrap();
+    let set_acl = |rule| {
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", rule])
+                .arg(&destination.path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+
+    // A grant confined to the existing parent does not affect the child.
+    set_acl("group:everyone allow readattr");
+    let safe_file = destination.path.join("private-output");
+    volume
+        .extract_file_to_path("tree/file", &safe_file)
+        .unwrap();
+    std::fs::remove_file(safe_file).unwrap();
+
+    set_acl("group:everyone allow list,file_inherit,directory_inherit");
+    for failure in [
+        volume.extract_file_to_path("tree/file", &destination.path.join("file")),
+        volume.extract_tree_to_directory("tree", &destination.path.join("dir")),
+    ] {
+        assert!(failure.unwrap_err().to_string().contains("destination ACL"));
+    }
+    assert_eq!(std::fs::read_dir(&destination.path).unwrap().count(), 0);
+}
+
 #[test]
 fn extraction_creates_new_files_without_replacing_existing_ones() {
     let vault_path = TestPath::file("extract");
@@ -111,6 +151,44 @@ fn extraction_creates_new_files_without_replacing_existing_ones() {
         std::fs::read(tree_target.join("sub/file.txt")).unwrap(),
         b"complete plaintext"
     );
+
+    // Even a file that sorts first must wait for all directories to pass.
+    volume.add_file("tree/first.txt", b"first").unwrap();
+    let blocked = destination.path.join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("sub"), b"an existing file").unwrap();
+    assert!(volume.extract_tree_to_directory("tree", &blocked).is_err());
+    assert!(!blocked.join("first.txt").exists());
+    assert_eq!(
+        std::fs::read(blocked.join("sub")).unwrap(),
+        b"an existing file"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn tree_extraction_keeps_directories_distinct_on_short_name_volumes() {
+    let vault_path = TestPath::file("extract-short-names");
+    let destination = TestPath::directory("extract-short-name-destination");
+    let long = destination.path.join("DocumentFolder");
+    let short = destination.path.join("DOCUME~1");
+    std::fs::create_dir(&long).unwrap();
+    // Short-name generation is a per-volume setting. A fresh directory
+    // tells us which behavior the test volume actually provides.
+    let has_alias = short.try_exists().unwrap();
+
+    let mut volume = create_test_vault(&vault_path.path);
+    volume.add_file("tree/DocumentFolder/one", b"one").unwrap();
+    volume.add_file("tree/DOCUME~1/two", b"two").unwrap();
+    let result = volume.extract_tree_to_directory("tree", &destination.path);
+    if has_alias {
+        assert!(matches!(result, Err(crate::VaultError::FileError(_))));
+        assert_eq!(std::fs::read_dir(&long).unwrap().count(), 0);
+    } else {
+        result.unwrap();
+        assert_eq!(std::fs::read(long.join("one")).unwrap(), b"one");
+        assert_eq!(std::fs::read(short.join("two")).unwrap(), b"two");
+    }
 }
 
 #[cfg(unix)]

@@ -46,9 +46,9 @@ key. It does not replace the master key or re-encrypt the files. Someone who can
 recover the master key from an old backup can still use that key; changing the
 password does not revoke that access.
 
-### Using either cipher without publishing the choice
+### Single-cipher vaults (format 1)
 
-The selected cipher encrypts the header, catalog, and file contents:
+In format 1 the selected cipher encrypts the header, catalog, and file contents:
 
 - **XChaCha20-Poly1305** is the default. Each encryption gets a random 192-bit nonce.
 - **AES-256-GCM-SIV** uses a random 96-bit nonce.
@@ -71,6 +71,33 @@ authenticated, so changing those extra bytes also makes decryption fail. This
 hides the explicit cipher choice; it does not hide the vault format, public
 Argon2 settings, or operation timing.
 
+### Cascade vaults (format 2)
+
+The optional cascade encrypts each header payload, catalog chunk, and file
+chunk with AES-256-GCM-SIV, then encrypts the complete result, including its
+tag, with XChaCha20-Poly1305. The public format version identifies this choice.
+Each record has a fresh random 192-bit nonce and two 128-bit tags.
+
+We derive separate AES and XChaCha layer keys with distinct HKDF-SHA256 labels
+under each purpose key. The first 96 nonce bits select an AES subkey through
+HKDF. The last 96 bits are the AES nonce under that subkey. XChaCha uses all
+192 bits. A repeated suffix with a different prefix therefore uses a separately
+derived AES key. Repeating the full nonce under the same purpose key reuses
+both layers' key and nonce pairs.
+
+Opening verifies the outer ciphertext, reproduces its complete encrypted bytes
+and compares them, and verifies the inner tag before returning plaintext. This
+follows the generic combiner in section 3 of Poettering and Rösler's
+[*Combiners for AEAD*](https://doi.org/10.13154/tosc.v2020.i1.121-143).
+Its goal is to preserve confidentiality and authentication if one cipher
+weakens. The published analysis assumes independent keys and distinct nonces
+for encryption. LunaCrypt also relies on its key derivation, random nonce
+generation, and their integration with the vault format. This integration has
+not had independent cryptographic review. Either a guessed password or an
+exposed master key gives access to both layers.
+
+### What a chunk authenticates
+
 Authentication also checks context, called *associated data*. That distinguishes
 file data from catalog data. For a file chunk, it includes which vault and file
 it belongs to, its position within the file, and where it is stored. Catalog
@@ -85,11 +112,12 @@ AES-GCM-SIV avoids the catastrophic loss of secrecy and authentication that
 AES-GCM can suffer when a nonce repeats. Repeats can still reveal that messages
 are equal, so fresh random nonces are still required.
 
-For AES vaults, the supported limit is **at most 2^32 record encryptions with the
-file-data key, and separately at most 2^32 with the catalog key**. A record is one
-encrypted chunk. Each contains at most 16 MiB of plaintext and uses a fresh
-random 96-bit nonce. This limit is conservative relative to the random-nonce
-limits in [RFC 8452, section 9](https://www.rfc-editor.org/rfc/rfc8452.html#section-9).
+For AES and cascade vaults, the supported limit is **at most 2^32 record
+encryptions with the file-data key, and separately at most 2^32 with the
+catalog key**. Each record encrypts at most 16 MiB of plaintext using a fresh
+random nonce. For single-cipher AES vaults, which use 96-bit nonces, this is
+conservative relative to the random-nonce limits in
+[RFC 8452, section 9](https://www.rfc-editor.org/rfc/rfc8452.html#section-9).
 
 Count rewrites and encrypted writes that later fail, as well as writes to every
 copy of the vault that shares its master key. The library does not enforce a
@@ -217,23 +245,30 @@ Start worker processes before opening vaults, or have the child promptly call
 ## Filesystem and platform requirements
 
 Vault locks coordinate applications that respect them. Their enforcement varies
-by platform, and they do not replace filesystem permissions. Each process that
-uses a vault must open its own handle. Leave locking to the library. While a vault
+by platform, and they do not replace filesystem permissions. The filesystem
+must provide a stable file identifier so LunaCrypt can recognize multiple handles
+to the same vault. Each process that uses a vault must open its own handle.
+Leave locking to the library. While a vault
 is open, any copy of a supplied handle held by the application must not seek,
 truncate, write, lock, unlock, or change its flags.
 
-Use private application directories or other protected destinations. The library
-holds parent-directory handles so replacing an ancestor path cannot redirect
-where it publishes or cleans up files. This does not protect against someone
-who can replace temporary entries inside the destination directory itself.
+Use directories where only trusted users can replace entries or change access
+rules. The library holds parent-directory handles so replacing an ancestor path
+cannot redirect where it publishes or cleans up files. Someone who can replace
+temporary entries inside the destination can still interfere with those operations.
 
-Creation, path export, and extraction use private temporary files in the same
-directory as the destination. Making a completed file visible at its final path
-is atomic and refuses to replace anything already there. On Unix, newly created
+Vault creation, vault import and export by path, and file extraction use
+temporary files in the destination directory. Publishing a completed file at
+its final path is atomic and refuses to replace anything already there. On Unix, newly created
 files request mode `0600` (owner read/write), and extracted directories request
-`0700` (owner only). Windows uses the directory's access-control rules. Permissions
-on caller-supplied handles are the caller's responsibility. Named temporary
-files, including plaintext extraction files, can remain after an abrupt exit.
+`0700` (owner only). On macOS, the library also checks the parent for inheritable
+ACL grants and verifies the new file or directory's owner, mode, and ACL before
+writing its contents. It rejects inheritable grants that apply to new output,
+including grants that name the owner. A destination that ignores ownership or
+whose permissions cannot be verified is also rejected. Windows uses the
+directory's access-control rules. Permissions on caller-supplied handles are
+the caller's responsibility. Named temporary files, including plaintext
+extraction files, can remain after an abrupt exit.
 
 The details depend on the platform:
 
@@ -241,6 +276,12 @@ The details depend on the platform:
   to replace an existing destination.
 - Other platforms, including Windows, use atomic hard-link creation instead.
   This step fails on filesystems without hard links, such as Windows FAT/exFAT.
+- On Windows, directory listing, creation, publication, and cleanup preserve
+  the drive or network-share path obtained from the open directory handle.
+- During tree extraction, the filesystem must identify each destination
+  directory. If two stored names resolve to the same directory, extraction
+  stops before publishing any files. Directories created during these checks
+  can remain.
 - On Unix, failures to synchronize the parent directory are reported. There is
   no equivalent directory-sync guarantee here on Windows, so survival after
   power loss depends on its filesystem behavior.

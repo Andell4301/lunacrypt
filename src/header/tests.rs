@@ -2,8 +2,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::{
     slot::{
-        CIPHERTEXT_OFFSET, KDF_OFFSET, NONCE_OFFSET, OUTER_MAC_OFFSET, RESERVED_OFFSET,
-        SALT_OFFSET, outer_mac_bytes,
+        CIPHERTEXT_OFFSET, KDF_OFFSET, NONCE_OFFSET, OUTER_MAC_END, OUTER_MAC_OFFSET, SALT_OFFSET,
+        outer_mac_bytes, outer_mac_valid,
     },
     *,
 };
@@ -27,8 +27,10 @@ fn changing_the_encrypted_cipher_choice_fails_authentication() {
         let payload = HeaderPayload::create(cipher_id, 4096, 100, 256).unwrap();
         let mut raw = build_slot(0, 1, &pw, KdfParams::for_tests(), &payload).unwrap();
         let parsed = parse_slot(raw, 0).unwrap().unwrap();
-        let decoded = decrypt_slot(&parsed, &pw).unwrap().unwrap();
-        assert_eq!(decoded.payload.fields().cipher_id, cipher_id);
+        assert!(matches!(
+            probe_slot(&parsed, &pw).unwrap(),
+            SlotProbe::Authenticated(candidate) if candidate.payload.fields().cipher_id == cipher_id
+        ));
 
         // Flip the encrypted byte where the payload stores its cipher choice.
         // Recalculate the outer MAC so that check passes. The cipher's own
@@ -36,10 +38,13 @@ fn changing_the_encrypted_cipher_choice_fails_authentication() {
         raw[CIPHERTEXT_OFFSET + 20] ^=
             u8::from(CipherId::XChaCha20Poly1305) ^ u8::from(CipherId::Aes256GcmSiv);
         let mac = outer_mac_bytes(&raw, 0, payload.master_key()).unwrap();
-        raw[OUTER_MAC_OFFSET..RESERVED_OFFSET].copy_from_slice(&mac);
+        raw[OUTER_MAC_OFFSET..OUTER_MAC_END].copy_from_slice(&mac);
         let tampered = parse_slot(raw, 0).unwrap().unwrap();
         assert!(outer_mac_valid(&tampered, payload.master_key()).unwrap());
-        assert!(decrypt_slot(&tampered, &pw).unwrap().is_none());
+        assert!(matches!(
+            probe_slot(&tampered, &pw).unwrap(),
+            SlotProbe::NoMatch
+        ));
     }
 }
 
@@ -50,30 +55,55 @@ fn wrong_password_fails_authentication_but_empty_password_fails_validation() {
         let payload = HeaderPayload::create(cipher_id, 4096, 100, 256).unwrap();
         let raw = build_slot(0, 1, &pw, KdfParams::for_tests(), &payload).unwrap();
         let parsed = parse_slot(raw, 0).unwrap().unwrap();
-        assert!(
-            decrypt_slot(&parsed, &password(b"wrong password"))
-                .unwrap()
-                .is_none()
-        );
-        let failure = decrypt_slot(&parsed, &password(b""));
+        assert!(matches!(
+            probe_slot(&parsed, &password(b"wrong password")).unwrap(),
+            SlotProbe::NoMatch
+        ));
+        let failure = probe_slot(&parsed, &password(b""));
         assert!(matches!(failure, Err(VaultError::KdfError(_))));
     }
 }
 
 #[test]
-fn header_copies_with_the_same_update_number_must_choose_the_same_cipher() {
+fn authenticated_header_copies_must_agree_on_the_cipher_across_generations() {
     let (_path, file) = temp_file();
     let pw = password(b"example password");
     let kdf = KdfParams::for_tests();
     let payload = HeaderPayload::create(CipherId::XChaCha20Poly1305, 4096, 100, 256).unwrap();
     let first = build_slot(0, 1, &pw, kdf, &payload).unwrap();
+    write_slot(&file, 0, &first).unwrap();
     let mut bytes = payload.to_bytes(1).unwrap();
     bytes.expose_secret_mut()[20] = CipherId::Aes256GcmSiv.into();
-    let other_payload = HeaderPayload::from_bytes(&bytes, 1).unwrap();
-    let second = build_slot(1, 1, &pw, kdf, &other_payload).unwrap();
+    let other_payload = HeaderPayload::from_bytes(&bytes, HeaderVersion::V1, 1).unwrap();
+    for generation in [1, 2] {
+        let second = build_slot(1, generation, &pw, kdf, &other_payload).unwrap();
+        write_slot(&file, 1, &second).unwrap();
+        assert!(matches!(open_pair(&file, &pw), Err(VaultError::Corrupt(_))));
+    }
+    drop(file);
+}
+
+#[test]
+fn authenticated_header_copies_must_agree_on_the_format_across_password_changes() {
+    let (_path, file) = temp_file();
+    let old = password(b"old password");
+    let new = password(b"new password");
+    let kdf = KdfParams::for_tests();
+    let payload = HeaderPayload::create(CipherId::XChaCha20Poly1305, 4096, 100, 256).unwrap();
+    let first = build_slot(0, 1, &old, kdf, &payload).unwrap();
     write_slot(&file, 0, &first).unwrap();
+
+    let mut bytes = payload.to_bytes(1).unwrap();
+    bytes.expose_secret_mut()[8..12].copy_from_slice(&[0, 2, 0, 2]);
+    bytes.expose_secret_mut()[20] = CipherId::Cascade.into();
+    let other_payload = HeaderPayload::from_bytes(&bytes, HeaderVersion::V2, 1).unwrap();
+    let second = build_slot(1, 2, &new, kdf, &other_payload).unwrap();
     write_slot(&file, 1, &second).unwrap();
-    assert!(open_pair(&file, &pw).is_err());
+    for pw in [&old, &new] {
+        assert!(
+            matches!(open_pair(&file, pw), Err(VaultError::Corrupt(message)) if message.contains("format version"))
+        );
+    }
     drop(file);
 }
 
@@ -99,7 +129,10 @@ fn header_copies_cannot_be_moved_between_slots() {
         let payload = HeaderPayload::create(cipher_id, 4096, 100, 256).unwrap();
         let raw = build_slot(0, 1, &pw, KdfParams::for_tests(), &payload).unwrap();
         let moved = parse_slot(raw, 1).unwrap().unwrap();
-        assert!(decrypt_slot(&moved, &pw).unwrap().is_none());
+        assert!(matches!(
+            probe_slot(&moved, &pw).unwrap(),
+            SlotProbe::NoMatch
+        ));
         assert!(!outer_mac_valid(&moved, payload.master_key()).unwrap());
     }
 }
@@ -166,22 +199,18 @@ fn a_header_copy_with_a_valid_mac_but_invalid_fields_is_rejected() {
     let kdf = KdfParams::for_tests();
     let pw = password(b"example password");
     let payload = HeaderPayload::create(CipherId::XChaCha20Poly1305, 4096, 100, 256).unwrap();
-    let mut pair = build_pair(1, &pw, kdf, &payload).unwrap();
-
-    pair[1][RESERVED_OFFSET] = 1;
-    let mac = outer_mac_bytes(&pair[1], 1, payload.master_key()).unwrap();
-    pair[1][OUTER_MAC_OFFSET..RESERVED_OFFSET].copy_from_slice(&mac);
+    let pair = build_pair(1, &pw, kdf, &payload).unwrap();
     write_slot(&file, 0, &pair[0]).unwrap();
-    write_slot(&file, 1, &pair[1]).unwrap();
-    file.sync_all().unwrap();
-
-    let error = match open_pair(&file, &pw) {
-        Ok(_) => panic!("authenticated malformed header slot was accepted"),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(error, VaultError::Corrupt(message) if message.contains("authenticated header slot"))
-    );
+    for (offset, value) in [(OUTER_MAC_END, 1), (9, 3)] {
+        let mut malformed = pair[1];
+        malformed[offset] = value;
+        let mac = outer_mac_bytes(&malformed, 1, payload.master_key()).unwrap();
+        malformed[OUTER_MAC_OFFSET..OUTER_MAC_END].copy_from_slice(&mac);
+        write_slot(&file, 1, &malformed).unwrap();
+        assert!(
+            matches!(open_pair(&file, &pw), Err(VaultError::Corrupt(message)) if message.contains("authenticated header slot"))
+        );
+    }
 
     drop(file);
 }

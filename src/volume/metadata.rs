@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{
-    chunk_io::{metadata_chunk_aad, read_record, write_record},
+    chunk_io::{metadata_chunk_aad, read_record, seal_record, write_record},
     file_table::{Catalog, DecodedCatalog, MAX_ENCODED_CATALOG_BYTES},
 };
 use crate::{cipher::Cipher, errors::VaultError, header::CONTAINER_ID_LEN};
@@ -37,6 +37,22 @@ pub(super) enum SnapshotWritePhase {
 pub(super) struct SnapshotWriteError {
     pub error: VaultError,
     pub phase: SnapshotWritePhase,
+}
+
+impl SnapshotWriteError {
+    fn before_head(error: VaultError) -> Self {
+        Self {
+            error,
+            phase: SnapshotWritePhase::BeforeHead,
+        }
+    }
+
+    fn publishing_head(error: VaultError) -> Self {
+        Self {
+            error,
+            phase: SnapshotWritePhase::PublishingHead,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -123,7 +139,7 @@ impl MetadataCandidate {
 /// that distinction: if the checked head shows a newer update, choosing an
 /// older catalog would silently hide it.
 pub(super) enum MetadataCopyState {
-    /// The first chunk could not be read or failed authentication.
+    /// The first chunk failed authentication.
     Unreadable(VaultError),
     /// The first chunk passes authentication, but the catalog copy is invalid.
     /// Trust its update number (generation) only after checking all head fields,
@@ -312,19 +328,15 @@ pub(super) fn write_snapshot(
     prepared: &PreparedMetadata,
 ) -> Result<(), SnapshotWriteError> {
     if generation == 0 {
-        return Err(SnapshotWriteError {
-            error: VaultError::corrupt("metadata generation must be non-zero"),
-            phase: SnapshotWritePhase::BeforeHead,
-        });
+        return Err(SnapshotWriteError::before_head(VaultError::corrupt(
+            "metadata generation must be non-zero",
+        )));
     }
     #[cfg(test)]
     if let Some(failure) = take_snapshot_failure(slot, SnapshotWritePhase::BeforeHead) {
         return Err(failure);
     }
-    let start = copy_start(slot, copy_chunks).map_err(|error| SnapshotWriteError {
-        error,
-        phase: SnapshotWritePhase::BeforeHead,
-    })?;
+    let start = copy_start(slot, copy_chunks).map_err(SnapshotWriteError::before_head)?;
     let head_payload = chunk_size as usize - HEAD_LEN;
     let mut consumed = prepared.bytes.len().min(head_payload);
     let mut plaintext = Zeroizing::new(vec![0u8; chunk_size as usize]);
@@ -340,7 +352,14 @@ pub(super) fn write_snapshot(
         let take = remaining.min(chunk_size as usize);
         plaintext[..take].copy_from_slice(&prepared.bytes[consumed..consumed + take]);
         consumed += take;
-        let aad = metadata_chunk_aad(container_id, slot, logical, physical, chunk_size);
+        let aad = metadata_chunk_aad(
+            container_id,
+            slot,
+            logical,
+            physical,
+            chunk_size,
+            cipher.id(),
+        );
         write_record(
             file,
             cipher,
@@ -349,14 +368,13 @@ pub(super) fn write_snapshot(
             &aad,
             plaintext.as_slice(),
         )
-        .map_err(|error| SnapshotWriteError {
-            error,
-            phase: SnapshotWritePhase::BeforeHead,
-        })?;
+        .map_err(SnapshotWriteError::before_head)?;
     }
-    file.sync_data().map_err(|error| SnapshotWriteError {
-        error: VaultError::from_io("failed to synchronize metadata body records", error),
-        phase: SnapshotWritePhase::BeforeHead,
+    file.sync_data().map_err(|error| {
+        SnapshotWriteError::before_head(VaultError::from_io(
+            "failed to synchronize metadata body records",
+            error,
+        ))
     })?;
 
     // Reuse the buffer for the first chunk: its description and catalog bytes.
@@ -372,22 +390,42 @@ pub(super) fn write_snapshot(
     // 68..72 is reserved and remains zero.
     let head_take = prepared.bytes.len().min(head_payload);
     head[HEAD_LEN..HEAD_LEN + head_take].copy_from_slice(&prepared.bytes[..head_take]);
-    let aad = metadata_chunk_aad(container_id, slot, 0, start, chunk_size);
+    publish_head(file, cipher, container_id, chunk_size, slot, start, &head)
+}
+
+fn publish_head(
+    file: &File,
+    cipher: &Cipher,
+    container_id: &[u8; CONTAINER_ID_LEN],
+    chunk_size: u32,
+    slot: usize,
+    physical_chunk: u64,
+    head: &[u8],
+) -> Result<(), SnapshotWriteError> {
+    let aad = metadata_chunk_aad(
+        container_id,
+        slot,
+        0,
+        physical_chunk,
+        chunk_size,
+        cipher.id(),
+    );
+    let record = seal_record(cipher, chunk_size, physical_chunk, &aad, head)
+        .map_err(SnapshotWriteError::before_head)?;
     #[cfg(test)]
     if let Some(failure) = take_snapshot_failure(slot, SnapshotWritePhase::PublishingHead) {
         return Err(failure);
     }
-    write_record(file, cipher, chunk_size, start, &aad, head.as_slice()).map_err(|error| {
-        SnapshotWriteError {
+    // A partial write can make the new generation visible to recovery.
+    record
+        .write_to(file)
+        .map_err(SnapshotWriteError::publishing_head)?;
+    file.sync_data().map_err(|error| {
+        SnapshotWriteError::publishing_head(VaultError::from_io(
+            "failed to synchronize the metadata commit record",
             error,
-            phase: SnapshotWritePhase::PublishingHead,
-        }
-    })?;
-    file.sync_data().map_err(|error| SnapshotWriteError {
-        error: VaultError::from_io("failed to synchronize the metadata commit record", error),
-        phase: SnapshotWritePhase::PublishingHead,
-    })?;
-    Ok(())
+        ))
+    })
 }
 
 // Pass the sizes and copy position directly so recovery can check this copy
@@ -447,7 +485,14 @@ fn parse_authenticated_candidate(
             let physical = start
                 .checked_add(logical)
                 .ok_or_else(|| VaultError::corrupt("metadata chunk offset overflow"))?;
-            let aad = metadata_chunk_aad(container_id, slot, logical, physical, chunk_size);
+            let aad = metadata_chunk_aad(
+                container_id,
+                slot,
+                logical,
+                physical,
+                chunk_size,
+                cipher.id(),
+            );
             let body = read_record(file, cipher, chunk_size, physical, &aad)?;
             let remaining = total_len_usize - bytes.len();
             let take = remaining.min(chunk_size as usize);
@@ -481,33 +526,38 @@ pub(super) fn read_copy(
     chunk_size: u32,
     copy_chunks: u64,
     slot: usize,
-) -> MetadataCopyState {
-    let start = match copy_start(slot, copy_chunks) {
-        Ok(start) => start,
-        Err(error) => return MetadataCopyState::Unreadable(error),
-    };
-    let head_aad = metadata_chunk_aad(container_id, slot, 0, start, chunk_size);
+) -> Result<MetadataCopyState, VaultError> {
+    let start = copy_start(slot, copy_chunks)?;
+    let head_aad = metadata_chunk_aad(container_id, slot, 0, start, chunk_size, cipher.id());
+    // Recovery treats corruption as evidence about the bytes on disk. A
+    // storage or key protection error leaves us unable to judge those bytes.
     let head = match read_record(file, cipher, chunk_size, start, &head_aad) {
         Ok(head) => head,
-        Err(error) => return MetadataCopyState::Unreadable(error),
+        Err(error @ VaultError::Corrupt(_)) => return Ok(MetadataCopyState::Unreadable(error)),
+        Err(error) => return Err(error),
     };
-    match parse_authenticated_candidate(
-        file,
-        cipher,
-        container_id,
-        chunk_size,
-        copy_chunks,
-        slot,
-        start,
-        head,
-    ) {
-        Ok(candidate) => MetadataCopyState::Authenticated(candidate),
-        Err((generation, digest, error)) => MetadataCopyState::AuthenticatedInvalid {
-            generation,
-            digest,
-            error,
+    Ok(
+        match parse_authenticated_candidate(
+            file,
+            cipher,
+            container_id,
+            chunk_size,
+            copy_chunks,
+            slot,
+            start,
+            head,
+        ) {
+            Ok(candidate) => MetadataCopyState::Authenticated(candidate),
+            Err((generation, digest, error @ VaultError::Corrupt(_))) => {
+                MetadataCopyState::AuthenticatedInvalid {
+                    generation,
+                    digest,
+                    error,
+                }
+            }
+            Err((_, _, error)) => return Err(error),
         },
-    }
+    )
 }
 
 pub(super) fn validate_catalog_copy(
@@ -519,7 +569,7 @@ pub(super) fn validate_catalog_copy(
     data_chunk_count: u64,
     slot: usize,
 ) -> Result<(), VaultError> {
-    match read_copy(file, cipher, container_id, chunk_size, copy_chunks, slot) {
+    match read_copy(file, cipher, container_id, chunk_size, copy_chunks, slot)? {
         MetadataCopyState::Authenticated(candidate) => {
             candidate.decode(data_chunk_count, chunk_size)?;
             Ok(())
@@ -532,6 +582,34 @@ pub(super) fn validate_catalog_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        secret_key::SecretKey,
+        test_support::{TEST_CIPHERS, TestPath},
+    };
+
+    #[test]
+    fn head_errors_identify_whether_the_record_write_was_attempted() {
+        let path = TestPath::file("metadata-head-write");
+        let file = path.create_file();
+        let read_only = File::open(&path.path).unwrap();
+        let container_id = [1; CONTAINER_ID_LEN];
+        let head = [0u8; 4096];
+        for id in TEST_CIPHERS {
+            let cipher = Cipher::new(id, SecretKey::zeroed().unwrap()).unwrap();
+            // An incomplete plaintext chunk makes sealing fail before touching the file.
+            let failure =
+                publish_head(&file, &cipher, &container_id, 4096, 0, 0, &head[1..]).unwrap_err();
+            assert!(matches!(failure.error, VaultError::CryptoError(_)));
+            assert_eq!(failure.phase, SnapshotWritePhase::BeforeHead);
+            assert_eq!(file.metadata().unwrap().len(), 0);
+
+            // The same code with a valid chunk reaches the write on this handle.
+            let failure =
+                publish_head(&read_only, &cipher, &container_id, 4096, 0, 0, &head).unwrap_err();
+            assert!(matches!(failure.error, VaultError::FileError(_)));
+            assert_eq!(failure.phase, SnapshotWritePhase::PublishingHead);
+        }
+    }
 
     #[test]
     fn default_catalog_space_grows_with_vault_size_within_minimum_and_maximum() {

@@ -199,6 +199,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "calcifer-macos-acl"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d623f1bbaccbe0d1c6a9e4d2366feef6e179ac4e235aa86342601caf29358df4"
+
+[[package]]
 name = "cap-fs-ext"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -596,21 +602,24 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lunacrypt"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm-siv",
  "argon2",
  "byte-unit",
+ "calcifer-macos-acl",
  "cap-fs-ext",
  "cap-std",
  "chacha20poly1305",
  "clap",
+ "ctutils",
  "focaccia",
  "fs2",
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "libc",
  "memmap2",
  "polyval",
  "region",

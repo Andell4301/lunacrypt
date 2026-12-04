@@ -75,6 +75,7 @@ impl<'a> ContentReader<'a> {
             logical,
             physical,
             self.chunk_size,
+            self.cipher.id(),
         );
         let mut plaintext = read_record(self.file, self.cipher, self.chunk_size, physical, &aad)
             .map_err(|error| match error {

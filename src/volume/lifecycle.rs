@@ -41,9 +41,9 @@ const RANDOM_FILL_BUFFER_SIZE: usize = 1024 * 1024;
 
 fn build_ciphers(payload: &HeaderPayload) -> Result<(Cipher, Cipher), VaultError> {
     let id = payload.fields().cipher_id;
-    let data_key = expand_key(payload.master_key(), KeyDomain::FileData)?;
-    let metadata_key = expand_key(payload.master_key(), KeyDomain::Metadata)?;
-    Ok((Cipher::new(id, data_key), Cipher::new(id, metadata_key)))
+    let data_cipher = Cipher::new(id, expand_key(payload.master_key(), KeyDomain::FileData)?)?;
+    let metadata_cipher = Cipher::new(id, expand_key(payload.master_key(), KeyDomain::Metadata)?)?;
+    Ok((data_cipher, metadata_cipher))
 }
 
 fn fill_with_random_bytes(mut file: &File, offset: u64, length: u64) -> Result<(), VaultError> {
@@ -323,7 +323,12 @@ impl Volume {
             chunk_size,
             options.metadata_capacity,
         )?;
-        let expected_len = validate_geometry(chunk_size, data_chunk_count, metadata_copy_chunks)?;
+        let expected_len = validate_geometry(
+            chunk_size,
+            data_chunk_count,
+            metadata_copy_chunks,
+            options.cipher,
+        )?;
         file.set_len(expected_len)
             .map_err(|error| VaultError::from_io("failed to size the new vault", error))?;
         if options.fill_data_area {
@@ -543,6 +548,7 @@ impl Volume {
             fields.chunk_size,
             fields.data_chunk_count,
             fields.metadata_copy_chunks,
+            fields.cipher_id,
         )?;
         if actual_len != expected_len {
             return Err(VaultError::corrupt(format!(

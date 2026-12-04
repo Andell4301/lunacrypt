@@ -7,8 +7,11 @@ use std::{
 
 use crate::{CipherId, Password};
 
-pub(crate) const TEST_CIPHERS: [CipherId; 2] =
-    [CipherId::XChaCha20Poly1305, CipherId::Aes256GcmSiv];
+pub(crate) const TEST_CIPHERS: [CipherId; 3] = [
+    CipherId::XChaCha20Poly1305,
+    CipherId::Aes256GcmSiv,
+    CipherId::Cascade,
+];
 
 pub(crate) fn password(bytes: &[u8]) -> Password {
     Password::new(Box::new(bytes.to_vec()))

@@ -16,19 +16,32 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
+THIRD_PARTY_NOTICE_FILE = "THIRD-PARTY-NOTICES.txt"
 NOTICE_NAME = re.compile(
     r"^(?:licen[sc]es?|copying|copyrights?|notices?)(?:$|[. _-])", re.IGNORECASE
 )
+
+
+def supplemental_notices():
+    text = (ROOT / THIRD_PARTY_NOTICE_FILE).read_text(encoding="utf-8")
+    parts = re.split(r"^## ([^\n]+)\n", text, flags=re.MULTILINE)
+    notices = {}
+    for package, notice in zip(parts[1::2], parts[2::2], strict=True):
+        if package in notices or not notice.strip():
+            raise ValueError(f"duplicate or empty supplemental notice for {package}")
+        notices[package] = notice.lstrip("\n")
+    return notices
 
 
 def dependency_notices(metadata, root_id):
     sections = [
         "Third-party licenses and notices\n"
         "===============================\n\n"
-        "These are the original license and notice files from Cargo's resolved\n"
+        "These are the original licenses and notices for Cargo's resolved\n"
         "dependencies for this target, including build and development tools.\n"
         "Some listed packages may not be included in the executable.\n"
     ]
+    supplemental = supplemental_notices()
     resolved_ids = {node["id"] for node in metadata["resolve"]["nodes"]}
     packages = sorted(metadata["packages"], key=lambda p: (p["name"], p["version"], p["id"]))
     for package in packages:
@@ -42,16 +55,19 @@ def dependency_notices(metadata, root_id):
         }
         if package["license_file"]:
             files.add(source / package["license_file"])
-        if not files:
-            raise ValueError(
-                f"no license files found for {package['name']} {package['version']}"
-            )
-
+        package_version = f"{package['name']} {package['version']}"
         sections.append(
-            f"\n{'=' * 72}\n{package['name']} {package['version']}\n"
+            f"\n{'=' * 72}\n{package_version}\n"
             f"License expression: {package['license'] or 'see license files'}\n"
             f"Source: {package['source'] or package.get('repository') or 'local dependency'}\n"
         )
+        if not files:
+            # Use the checked-in upstream notice only for the named version.
+            notice = supplemental.get(package_version)
+            if notice is None:
+                raise ValueError(f"no license files found for {package_version}")
+            sections.append(f"\n--- Checked-in notice ---\n\n{notice}")
+            continue
         for path in sorted(files, key=lambda path: path.relative_to(source).as_posix()):
             if not path.resolve().is_relative_to(source):
                 raise ValueError(f"license file is outside its package: {path}")
@@ -125,7 +141,7 @@ def main():
         "RELEASE_NOTES.md", "LICENSE-GPL-3.0",
     ]:
         files.append((name, (ROOT / name).read_bytes(), 0o644))
-    files.append(("THIRD-PARTY-NOTICES.txt", dependency_notices(metadata, root_id), 0o644))
+    files.append((THIRD_PARTY_NOTICE_FILE, dependency_notices(metadata, root_id), 0o644))
 
     prefix = f"lunacrypt-v{version}-{args.target}"
     filename = prefix + (".zip" if windows else ".tar.gz")

@@ -2,7 +2,7 @@ use super::{
     chunk_io::expected_file_len,
     metadata::{METADATA_COPY_COUNT, metadata_copy_chunks_are_supported},
 };
-use crate::errors::VaultError;
+use crate::{CipherId, errors::VaultError};
 
 /// Smallest supported chunk size before encryption, in bytes (4 KiB).
 pub const MIN_CHUNK_SIZE: u32 = 4096;
@@ -49,6 +49,7 @@ pub(super) fn validate_geometry(
     chunk_size: u32,
     data_chunk_count: u64,
     metadata_copy_chunks: u64,
+    cipher: CipherId,
 ) -> Result<u64, VaultError> {
     validate_chunk_size(chunk_size).map_err(|_| VaultError::corrupt("invalid chunk size"))?;
     if data_chunk_count == 0 || data_chunk_count > MAX_DATA_CHUNKS {
@@ -66,7 +67,7 @@ pub(super) fn validate_geometry(
         return Err(VaultError::corrupt("invalid metadata arena size"));
     }
     let total = total_physical_chunks(metadata_copy_chunks, data_chunk_count)?;
-    let expected = expected_file_len(total, chunk_size)?;
+    let expected = expected_file_len(total, chunk_size, cipher)?;
     if expected > MAX_CONTAINER_FILE_BYTES {
         return Err(VaultError::corrupt(
             "vault file exceeds the supported limit",
@@ -78,7 +79,10 @@ pub(super) fn validate_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::volume::metadata::{MIN_METADATA_CAPACITY, choose_metadata_copy_chunks};
+    use crate::{
+        test_support::TEST_CIPHERS,
+        volume::metadata::{MIN_METADATA_CAPACITY, choose_metadata_copy_chunks},
+    };
 
     #[test]
     fn accepts_the_maximum_data_capacity_and_rejects_one_chunk_more() {
@@ -86,7 +90,14 @@ mod tests {
         let metadata_chunks =
             choose_metadata_copy_chunks(1, chunk_size, Some(MIN_METADATA_CAPACITY)).unwrap();
         let max_data_chunks = MAX_DATA_BYTES / u64::from(chunk_size);
-        assert!(validate_geometry(chunk_size, max_data_chunks, metadata_chunks).is_ok());
-        assert!(validate_geometry(chunk_size, max_data_chunks + 1, metadata_chunks).is_err());
+        for cipher in TEST_CIPHERS {
+            assert!(
+                validate_geometry(chunk_size, max_data_chunks, metadata_chunks, cipher).is_ok()
+            );
+            assert!(
+                validate_geometry(chunk_size, max_data_chunks + 1, metadata_chunks, cipher)
+                    .is_err()
+            );
+        }
     }
 }

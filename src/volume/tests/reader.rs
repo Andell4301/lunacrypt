@@ -171,7 +171,7 @@ fn failed_authentication_clears_all_requested_output_even_after_a_partial_read()
         let second_physical = volume
             .physical_chunk_for_data_chunk(entry.start_chunk + 1)
             .unwrap();
-        let corrupt_offset = record_offset(second_physical, volume.chunk_size).unwrap()
+        let corrupt_offset = record_offset(second_physical, volume.chunk_size, cipher).unwrap()
             + RECORD_NONCE_LEN as u64
             + 13;
         flip_byte_in_file(&volume.file, corrupt_offset);

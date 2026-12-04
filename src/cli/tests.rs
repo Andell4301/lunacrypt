@@ -174,6 +174,7 @@ fn create_accepts_short_and_full_encryption_names() {
         ("xchacha20-poly1305", CipherId::XChaCha20Poly1305),
         ("aes", CipherId::Aes256GcmSiv),
         ("aes-256-gcm-siv", CipherId::Aes256GcmSiv),
+        ("cascade", CipherId::Cascade),
     ] {
         let cli = Cli::try_parse_from([
             "lunacrypt",

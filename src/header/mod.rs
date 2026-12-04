@@ -4,11 +4,12 @@ mod slot;
 use std::fs::File;
 
 pub(crate) use payload::HeaderPayload;
-use slot::{ParsedSlot, decrypt_slot, outer_mac_valid, outer_mac_valid_raw, parse_slot, read_slot};
+use slot::{ParsedSlot, SlotProbe, outer_mac_valid_raw, parse_slot, probe_slot, read_slot};
 pub(crate) use slot::{build_slot, write_slot};
 
 use crate::{
     Password,
+    cipher::CipherId,
     errors::VaultError,
     kdf::{KdfParams, validate_password_length},
 };
@@ -17,6 +18,43 @@ pub(crate) const HEADER_SLOT_SIZE: usize = 4096;
 pub(crate) const HEADER_SLOT_COUNT: usize = 2;
 pub(crate) const DATA_AREA_OFFSET: u64 = (HEADER_SLOT_SIZE * HEADER_SLOT_COUNT) as u64;
 pub(crate) const CONTAINER_ID_LEN: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+enum HeaderVersion {
+    V1 = 1,
+    V2 = 2,
+}
+
+impl HeaderVersion {
+    fn from_bytes(bytes: [u8; 2]) -> Option<Self> {
+        match u16::from_be_bytes(bytes) {
+            1 => Some(Self::V1),
+            2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    fn to_bytes(self) -> [u8; 2] {
+        (self as u16).to_be_bytes()
+    }
+
+    /// Selects the format for creation. Existing vaults retain the version
+    /// authenticated at open, including during password changes and repair.
+    fn for_new_vault(cipher: CipherId) -> Self {
+        match cipher {
+            CipherId::XChaCha20Poly1305 | CipherId::Aes256GcmSiv => Self::V1,
+            CipherId::Cascade => Self::V2,
+        }
+    }
+
+    fn ciphers(self) -> &'static [CipherId] {
+        match self {
+            Self::V1 => &[CipherId::XChaCha20Poly1305, CipherId::Aes256GcmSiv],
+            Self::V2 => &[CipherId::Cascade],
+        }
+    }
+}
 
 pub(crate) struct OpenedHeader {
     pub payload: HeaderPayload,
@@ -51,111 +89,84 @@ pub(crate) fn open_pair(file: &File, password: &Password) -> Result<OpenedHeader
         [parse_slot(raws[0], 0)?, parse_slot(raws[1], 1)?];
 
     let mut candidates = Vec::new();
-    // See if any of the parsed slots can be decrypted with the provided password.
-    for slot in parsed.iter().flatten() {
-        if let Some(candidate) = decrypt_slot(slot, password)? {
-            candidates.push(candidate);
+    let mut invalid_payloads = [None, None];
+    for parsed_slot in parsed.iter().flatten() {
+        match probe_slot(parsed_slot, password)? {
+            SlotProbe::Authenticated(candidate) => candidates.push(candidate),
+            SlotProbe::InvalidPayload(reason) => invalid_payloads[parsed_slot.slot] = Some(reason),
+            SlotProbe::NoMatch => {}
         }
     }
-    if candidates.is_empty() {
+    let Some(reference) = candidates.first() else {
         return Err(VaultError::CryptoError(
             "invalid password or no recoverable header copy".to_string(),
         ));
+    };
+
+    // Password changes can advance the generation but must preserve the vault
+    // settings and master key. Comparing every decrypted and authenticated
+    // copy also catches a cipher conflict between two version 1 copies.
+    if candidates[1..]
+        .iter()
+        .any(|candidate| !candidate.payload.equivalent(&reference.payload))
+    {
+        return Err(VaultError::corrupt(
+            "authenticated header copies disagree about the vault settings",
+        ));
     }
 
-    // We couldn't check the outer MAC until a decrypted copy gave us the
-    // master key. Now revisit slots whose public fields failed parsing. If
-    // their MAC is valid, those invalid bytes are authenticated state. We
-    // can't safely treat that as ordinary damage and repair over it.
-    for candidate in &candidates {
-        for (slot, raw) in raws.iter().enumerate() {
-            if parsed[slot].is_none()
-                && outer_mac_valid_raw(raw, slot, candidate.payload.master_key())?
-            {
-                return Err(VaultError::corrupt(
-                    "an authenticated header slot is structurally malformed",
-                ));
-            }
+    // The master key stays the same when the password changes. It lets us
+    // authenticate the other copy's public fields even if its password is
+    // different or its public fields failed structural checks.
+    let mut authenticated_generations = [None; HEADER_SLOT_COUNT];
+    let mut newest_generation = reference.generation;
+    for (slot, raw) in raws.iter().enumerate() {
+        if !outer_mac_valid_raw(raw, slot, reference.payload.master_key())? {
+            continue;
         }
+        // An older copy may need a different password. If it did decrypt,
+        // its authenticated contents must still describe a valid header.
+        if let Some(reason) = invalid_payloads[slot].take() {
+            return Err(VaultError::corrupt(reason));
+        }
+        let parsed_slot = parsed[slot].as_ref().ok_or_else(|| {
+            VaultError::corrupt("an authenticated header slot is structurally malformed")
+        })?;
+        if parsed_slot.version != reference.payload.version() {
+            return Err(VaultError::corrupt(
+                "authenticated header copies disagree about the vault format version",
+            ));
+        }
+        newest_generation = newest_generation.max(parsed_slot.generation);
+        authenticated_generations[slot] = Some(parsed_slot.generation);
     }
 
-    // The master key stays the same when the password changes. So even if
-    // this password only decrypts an older copy, its recovered master key can
-    // authenticate a newer copy's public update number. Don't accept the older
-    // state when a newer authenticated copy exists.
-    let mut keep = Vec::with_capacity(candidates.len());
-    for candidate in &candidates {
-        let mut highest_authenticated = candidate.generation;
-        let mut same_generation_unreadable = false;
-        for parsed_slot in parsed.iter().flatten() {
-            // A parsed slot still needs authentication before we trust its number.
-            if outer_mac_valid(parsed_slot, candidate.payload.master_key())? {
-                highest_authenticated = highest_authenticated.max(parsed_slot.generation);
-                // At the same update number, both authenticated copies must
-                // open to the same payload. An unreadable or conflicting copy
-                // means we can't confirm that they agree.
-                if parsed_slot.generation == candidate.generation
-                    && !candidates.iter().any(|other| {
-                        other.slot == parsed_slot.slot
-                            && other.generation == candidate.generation
-                            && other.payload.equivalent(&candidate.payload)
-                    })
-                {
-                    same_generation_unreadable = true;
-                }
-            }
-        }
-        // Keep only the newest authenticated state with no unresolved copy
-        // at the same update number.
-        keep.push(highest_authenticated == candidate.generation && !same_generation_unreadable);
-    }
-    candidates = candidates
+    let healthy_slots = std::array::from_fn(|slot| {
+        candidates
+            .iter()
+            .any(|candidate| candidate.slot == slot && candidate.generation == newest_generation)
+    });
+    // Every authenticated copy at the newest generation must open with this
+    // password. This rejects stale credentials as well as inconsistent copies.
+    if authenticated_generations
         .into_iter()
-        .zip(keep)
-        .filter_map(|(candidate, keep)| keep.then_some(candidate))
-        .collect();
-
-    if candidates.is_empty() {
+        .zip(healthy_slots)
+        .any(|(generation, healthy)| generation == Some(newest_generation) && !healthy)
+    {
         return Err(VaultError::CryptoError(
             "no consistent header state can be recovered with this password".to_string(),
         ));
     }
-
-    let newest_generation = candidates
-        .iter()
-        .map(|candidate| candidate.generation)
-        .max()
-        .expect("non-empty candidates");
-    let selected_index = candidates
-        .iter()
-        .position(|candidate| candidate.generation == newest_generation)
-        .expect("newest generation has a candidate");
-    let selected = &candidates[selected_index];
-    if candidates
-        .iter()
-        .filter(|candidate| candidate.generation == newest_generation)
-        .any(|candidate| !candidate.payload.equivalent(&selected.payload))
-    {
-        return Err(VaultError::corrupt(
-            "header copies disagree at the same generation",
-        ));
-    }
-
-    let healthy: [bool; HEADER_SLOT_COUNT] = std::array::from_fn(|slot| {
-        candidates.iter().any(|candidate| {
-            candidate.slot == slot
-                && candidate.generation == newest_generation
-                && candidate.payload.equivalent(&selected.payload)
-        })
-    });
-
-    let selected = candidates.swap_remove(selected_index);
+    let selected = candidates
+        .into_iter()
+        .find(|candidate| healthy_slots[candidate.slot])
+        .ok_or_else(|| VaultError::corrupt("no authenticated header at the newest generation"))?;
     Ok(OpenedHeader {
         payload: selected.payload,
         generation: newest_generation,
-        degraded: healthy.iter().filter(|is_healthy| **is_healthy).count() != HEADER_SLOT_COUNT,
+        degraded: healthy_slots.contains(&false),
         kdf_params: selected.kdf_params,
-        healthy_slots: healthy,
+        healthy_slots,
     })
 }
 

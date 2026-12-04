@@ -83,9 +83,9 @@ filling the destination file.
 
 ### How do we know which cipher opens the header?
 
-The selected cipher, either XChaCha20-Poly1305 or AES-256-GCM-SIV, encrypts the
-headers, catalog, and file contents. But we keep that choice inside the encrypted
-header because we don't want to publish which one was selected.
+In format 1 the selected cipher, either XChaCha20-Poly1305 or AES-256-GCM-SIV,
+encrypts the headers, catalog, and file contents. We keep that choice inside
+the encrypted header because we don't want to publish which one was selected.
 
 So, when opening a header, we try the supported ciphers. We derive the password
 key once for that header, then use it for the attempts. We accept a result only
@@ -104,10 +104,21 @@ Leaving those bytes zero would give away AES even with its cipher ID encrypted.
 The vault still has a recognizable format and public password-derivation
 settings; this doesn't make the whole file look like random data.
 
+Format 2 selects the cascade for both header copies. Its public version and
+encrypted payload must agree on the suite. The master key is exposed only in
+protected memory. Switching suites requires a new vault.
+
+Creation chooses the format for a new vault. Opening checks which ciphers its
+stored version permits and retains that authenticated version for password
+changes and repairs. The slot layout has its own revision field. Both formats
+use slot revision 1 and keep the outer MAC at byte offset 380. It covers the
+whole slot, so recovery can authenticate a copy even when its format version
+is unknown.
+
 ## Chunks, records, and authentication
 
-A **chunk** is a fixed number of plaintext bytes. A **record** is what we write
-to disk after encrypting that chunk:
+A **chunk** is a fixed number of plaintext bytes. A format 1 **record** stores
+the encrypted chunk with its nonce and tag.
 
 ```text
 +----------------------+--------------------------+--------------------+
@@ -115,6 +126,14 @@ to disk after encrypting that chunk:
 | 24 bytes             | chunk_size bytes         | 16 bytes           |
 +----------------------+--------------------------+--------------------+
 ```
+
+Format 2 uses the same 24-byte nonce field. AES-256-GCM-SIV encrypts the
+chunk and produces a 16-byte tag. XChaCha20-Poly1305 encrypts those bytes
+together and appends its own 16-byte tag. The record occupies `chunk_size + 56`
+bytes, compared with `chunk_size + 40` in format 1. Record offsets and the
+expected length of the entire vault follow from the authenticated suite.
+The [cascade design](SECURITY.md#cascade-vaults-format-2) describes how a read
+checks these bytes and how the two layers use the stored nonce.
 
 The final chunk of a file is padded with zeros if needed. The catalog stores the
 real file length, so readers know where its contents end and can check that the
@@ -179,6 +198,9 @@ derived from the master key. It lets us check both headers once either one has
 revealed that master key. For example, an old password might decrypt an older
 header while its recovered master key proves that the other header has a newer
 password change. We mustn't accept the old header in that case.
+Conversely, the new password can repair a stale header that needs the old
+password. If the supplied password does decrypt a malformed payload and the
+vault's outer MAC authenticates those bytes, opening stops at any generation.
 
 We release the unchosen catalog's encoded bytes before expanding the chosen one,
 so opening doesn't need two complete catalogs in memory. File contents are
@@ -242,7 +264,10 @@ lock. These locks coordinate applications that respect them. They don't replace
 filesystem permissions or prevent an unrelated program from ignoring the lock.
 Within a process, the library checks handle identity before acquiring an OS lock
 because duplicate handles can refer to the same lock. On Unix, read-only volumes
-keep that OS lock until the last local reader session closes.
+keep that OS lock until the last local reader session closes. The process-wide
+registry only looks up and retires entries. Each file has its own mutex for
+acquiring and releasing the OS lock, so one slow filesystem cannot hold up
+lock operations on other vaults.
 
 The library's I/O helpers use explicit file positions on Unix and Windows.
 Other platforms use a mutex around moving the shared file cursor and reading or

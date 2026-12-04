@@ -4,7 +4,7 @@ use crate::test_support::TEST_CIPHERS;
 fn cipher(id: CipherId, key_byte: u8) -> Cipher {
     let mut key = SecretKey::zeroed().unwrap();
     key.expose_secret_mut().fill(key_byte);
-    Cipher::new(id, key)
+    Cipher::new(id, key).unwrap()
 }
 
 #[test]
@@ -12,9 +12,10 @@ fn cipher_ids_use_the_expected_numbers_and_reject_unknown_values() {
     assert_eq!(CipherId::default(), CipherId::XChaCha20Poly1305);
     assert_eq!(u8::from(CipherId::XChaCha20Poly1305), 1);
     assert_eq!(u8::from(CipherId::Aes256GcmSiv), 2);
+    assert_eq!(u8::from(CipherId::Cascade), 3);
     for value in u8::MIN..=u8::MAX {
         match value {
-            1 | 2 => assert_eq!(u8::from(CipherId::try_from(value).unwrap()), value),
+            1..=3 => assert_eq!(u8::from(CipherId::try_from(value).unwrap()), value),
             _ => assert!(CipherId::try_from(value).is_err()),
         }
     }
@@ -45,7 +46,7 @@ fn ciphers_can_encrypt_and_decrypt_with_random_nonces() {
         ] {
             let nonce = &nonce[..cipher.nonce_size()];
             let ciphertext = cipher.encrypt(nonce, b"context", plaintext).unwrap();
-            assert_eq!(ciphertext.len(), plaintext.len() + TAG_SIZE);
+            assert_eq!(ciphertext.len(), plaintext.len() + id.tag_size());
             assert_eq!(
                 cipher
                     .decrypt(nonce, b"context", &ciphertext)
@@ -72,14 +73,16 @@ fn decryption_fails_with_the_wrong_key_nonce_or_context() {
                 .decrypt(nonce, b"context-a", &ciphertext)
                 .is_err()
         );
-        // Changing one nonce byte must also fail authentication.
-        let mut other_nonce = nonce.to_vec();
-        other_nonce[0] ^= 1;
-        assert!(
-            sender
-                .decrypt(&other_nonce, b"context-a", &ciphertext)
-                .is_err()
-        );
+        // A cascade uses the first and last nonce bytes differently for AES.
+        for index in [0, nonce.len() - 1] {
+            let mut other_nonce = nonce.to_vec();
+            other_nonce[index] ^= 1;
+            assert!(
+                sender
+                    .decrypt(&other_nonce, b"context-a", &ciphertext)
+                    .is_err()
+            );
+        }
     }
 }
 
@@ -116,8 +119,8 @@ fn rejects_truncated_ciphertext() {
 
         for truncated_length in [
             0,                    // Empty.
-            TAG_SIZE - 1,         // Too short for tag.
-            TAG_SIZE,             // As many bytes as a tag, but still truncated.
+            id.tag_size() - 1,    // Too short for the tag or tags.
+            id.tag_size(),        // Only enough room for the tag or tags.
             ciphertext.len() - 1, // Final byte missing.
         ] {
             assert!(
@@ -157,7 +160,7 @@ fn aes256_gcm_siv_matches_published_output_for_empty_plaintext() {
     // https://www.rfc-editor.org/rfc/rfc8452.html#appendix-C.2
     let mut key: SecretKey = SecretKey::zeroed().unwrap();
     key.expose_secret_mut()[0] = 1;
-    let cipher = Cipher::new(CipherId::Aes256GcmSiv, key);
+    let cipher = Cipher::new(CipherId::Aes256GcmSiv, key).unwrap();
     let nonce = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let plaintext = [];
     let aad = [];
@@ -181,7 +184,7 @@ fn aes256_gcm_siv_matches_published_output_with_associated_data() {
     // https://www.rfc-editor.org/rfc/rfc8452.html#appendix-C.2
     let mut key: SecretKey = SecretKey::zeroed().unwrap();
     key.expose_secret_mut()[0] = 1;
-    let cipher = Cipher::new(CipherId::Aes256GcmSiv, key);
+    let cipher = Cipher::new(CipherId::Aes256GcmSiv, key).unwrap();
     let nonce = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let plaintext = [2, 0, 0, 0, 0, 0, 0, 0];
     let aad = [1];
@@ -207,7 +210,7 @@ fn xchacha20_poly1305_matches_published_output_with_associated_data() {
         0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d,
         0x9e, 0x9f,
     ]);
-    let cipher = Cipher::new(CipherId::XChaCha20Poly1305, key);
+    let cipher = Cipher::new(CipherId::XChaCha20Poly1305, key).unwrap();
     let nonce = [
         0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e,
         0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
@@ -236,4 +239,81 @@ fn xchacha20_poly1305_matches_published_output_with_associated_data() {
 
     let decrypted = cipher.decrypt(&nonce, &aad, &expected_ciphertext).unwrap();
     assert_eq!(decrypted.as_slice(), plaintext.as_slice());
+}
+
+#[test]
+fn cascade_matches_independently_computed_ciphertext() {
+    let cipher = cipher(CipherId::Cascade, 7);
+    let nonce = std::array::from_fn::<_, NONCE_STORAGE_SIZE, _>(|index| index as u8);
+    let aad = b"cascade context";
+    let plaintext = b"two authenticated layers";
+    // Generated independently with Python's HMAC-SHA256, cryptography's
+    // AESGCMSIV, and libsodium's XChaCha20-Poly1305 through PyNaCl.
+    let expected = [
+        0x8b, 0xb7, 0x3e, 0x36, 0xcc, 0xe5, 0x38, 0xe7, 0xef, 0x12, 0x8d, 0x06, 0x59, 0xdf, 0x65,
+        0xac, 0xf9, 0x4d, 0xb1, 0x00, 0xa3, 0xcf, 0xcc, 0x76, 0x3f, 0xf1, 0xca, 0xb7, 0xf7, 0xfc,
+        0xf0, 0x84, 0xb7, 0x35, 0x8f, 0x74, 0xdd, 0x4d, 0x08, 0x02, 0x1d, 0x15, 0xfd, 0xa9, 0x3e,
+        0x68, 0x07, 0x73, 0xdc, 0x76, 0x27, 0x5c, 0xee, 0x48, 0x16, 0x07,
+    ];
+
+    let mut buffer = [0; 56];
+    buffer[..plaintext.len()].copy_from_slice(plaintext);
+    cipher
+        .seal_in_place(&nonce, aad, &mut buffer, plaintext.len())
+        .unwrap();
+    assert_eq!(buffer, expected);
+    assert_eq!(cipher.encrypt(&nonce, aad, plaintext).unwrap(), expected);
+
+    let actual_len = cipher.open_in_place(&nonce, aad, &mut buffer).unwrap();
+    assert_eq!(&buffer[..actual_len], plaintext);
+    assert_eq!(&*cipher.decrypt(&nonce, aad, &expected).unwrap(), plaintext);
+}
+
+#[test]
+fn cascade_rejects_invalid_inner_tag_inside_valid_outer_layer() {
+    let cascade = cipher(CipherId::Cascade, 7);
+    let CipherKeys::Cascade { aes, xchacha } = &cascade.0 else {
+        unreachable!("expected cascade keys");
+    };
+    let nonce = [13; NONCE_STORAGE_SIZE];
+    let aad = b"test context";
+    let mut ciphertext = [0; 2 * TAG_SIZE];
+
+    let (prefix, aes_nonce) = nonce.split_at(AES_NONCE_SIZE);
+    let inner_key = expand_cascade_aes_record_key(aes, prefix).unwrap();
+    seal_layer(
+        &Aes256GcmSiv::new(inner_key.expose_secret().into()),
+        aes_nonce,
+        aad,
+        &mut ciphertext[..TAG_SIZE],
+    )
+    .unwrap();
+    ciphertext[0] ^= 1;
+    let outer = XChaCha20Poly1305::new(xchacha.expose_secret().into());
+    seal_layer(&outer, &nonce, aad, &mut ciphertext).unwrap();
+
+    let mut outer_only = ciphertext;
+    open_layer(&outer, &nonce, aad, &mut outer_only).unwrap();
+    verify_outer_ciphertext(&outer, &nonce, aad, &outer_only[..TAG_SIZE], &ciphertext).unwrap();
+    assert!(cascade.open_in_place(&nonce, aad, &mut ciphertext).is_err());
+}
+
+#[test]
+fn cascade_compares_the_recreated_outer_body_and_tag() {
+    let cascade = cipher(CipherId::Cascade, 7);
+    let CipherKeys::Cascade { xchacha, .. } = &cascade.0 else {
+        unreachable!("expected cascade keys");
+    };
+    let nonce = [16; NONCE_STORAGE_SIZE];
+    let aad = b"test context";
+    let mut ciphertext = [0; 2 * TAG_SIZE];
+    let outer = XChaCha20Poly1305::new(xchacha.expose_secret().into());
+    seal_layer(&outer, &nonce, aad, &mut ciphertext).unwrap();
+
+    let inner = [0; TAG_SIZE];
+    for index in [0, ciphertext.len() - 1] {
+        let mut tampered = ciphertext;
+        tampered[index] ^= 1;
+        assert!(verify_outer_ciphertext(&outer, &nonce, aad, &inner, &tampered).is_err());
+    }
 }
