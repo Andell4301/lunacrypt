@@ -312,9 +312,11 @@ impl VaultFileReader {
 ///
 /// A clone starts at the same position, then tracks its own position separately.
 /// Both cursors use the same reader and stop working together. Seeking can
-/// move past the end of the file; it does not read or authenticate data. If the
-/// reader is stopped, the next read returns an [`std::io::Error`] containing
-/// the [`VaultError`].
+/// move past the end of the file. [`Read::read`] and [`Read::read_exact`] wipe
+/// the supplied buffer on error. An exact read that reaches EOF early returns
+/// [`ErrorKind::UnexpectedEof`] and advances by any bytes read. A stopped
+/// reader returns an [`std::io::Error`] containing the [`VaultError`] when
+/// asked to read bytes.
 #[derive(Debug, Clone)]
 pub struct VaultFileCursor {
     reader: VaultFileReader,
@@ -339,11 +341,25 @@ impl Read for VaultFileCursor {
             .reader
             .read_at(self.position, buffer)
             .map_err(vault_error_to_io)?;
-        self.position = self
-            .position
-            .checked_add(read as u64)
-            .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "cursor position overflow"))?;
+        self.position = self.position.checked_add(read as u64).ok_or_else(|| {
+            buffer.zeroize();
+            IoError::new(ErrorKind::InvalidData, "cursor position overflow")
+        })?;
         Ok(read)
+    }
+
+    fn read_exact(&mut self, buffer: &mut [u8]) -> std::io::Result<()> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        // This reader fills the requested range up to EOF in one call and
+        // already wipes the full buffer on read errors. A short read can
+        // leave a verified prefix, so wipe it before reporting unexpected EOF.
+        if self.read(buffer)? != buffer.len() {
+            buffer.zeroize();
+            return Err(IoError::from(ErrorKind::UnexpectedEof));
+        }
+        Ok(())
     }
 }
 

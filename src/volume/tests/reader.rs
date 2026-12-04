@@ -1,5 +1,5 @@
 use std::{
-    io::{Read, Seek, SeekFrom},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     sync::{Arc, Barrier},
 };
 
@@ -89,6 +89,37 @@ fn reads_can_cross_chunk_boundaries_and_stop_at_the_end_of_the_file() {
 
         let mut cursor = reader.cursor();
         assert!(cursor.seek(SeekFrom::Current(-1)).is_err());
+    }
+}
+
+#[test]
+fn cursor_exact_reads_wipe_the_whole_buffer_on_error() {
+    for cipher in TEST_CIPHERS {
+        let vault_path = TestPath::file("reader-exact-eof");
+        let mut volume = create_test_vault_with_cipher(&vault_path.path, cipher);
+        volume.add_file("data.bin", b"verified bytes").unwrap();
+        let mut cursor = volume.open_file_reader("data.bin").unwrap().cursor();
+
+        cursor.seek(SeekFrom::End(-4)).unwrap();
+        let mut buffer = [0xa5; 8];
+        assert_eq!(
+            cursor.read_exact(&mut buffer).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(buffer, [0; 8]);
+        assert_eq!(cursor.stream_position().unwrap(), cursor.reader().len());
+
+        cursor.rewind().unwrap();
+        drop(volume);
+        buffer.fill(0xa5);
+        let error = cursor.read_exact(&mut buffer).unwrap_err();
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<VaultError>()),
+            Some(VaultError::ReaderRevoked(_))
+        ));
+        assert_eq!(buffer, [0; 8]);
     }
 }
 

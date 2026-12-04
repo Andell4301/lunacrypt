@@ -240,6 +240,9 @@ after its `Volume` is dropped.
 Read-only volumes hold shared file locks; a writable volume needs an exclusive
 lock. These locks coordinate applications that respect them. They don't replace
 filesystem permissions or prevent an unrelated program from ignoring the lock.
+Within a process, the library checks handle identity before acquiring an OS lock
+because duplicate handles can refer to the same lock. On Unix, read-only volumes
+keep that OS lock until the last local reader session closes.
 
 The library's I/O helpers use explicit file positions on Unix and Windows.
 Other platforms use a mutex around moving the shared file cursor and reading or
@@ -276,7 +279,7 @@ storage operations. Each row builds on the previous ones.
 | 4 | [io.rs](src/io.rs), [volume/chunk_io.rs](src/volume/chunk_io.rs), [volume/geometry.rs](src/volume/geometry.rs) | Reading at offsets, encrypted records, and checking sizes and positions. |
 | 5 | [volume/allocator.rs](src/volume/allocator.rs), [volume/file_table.rs](src/volume/file_table.rs), [its codec](src/volume/file_table/codec.rs), [its path rules](src/volume/file_table/path.rs) | Free ranges, file entries, saving the catalog, and portable filenames. |
 | 6 | [volume/metadata.rs](src/volume/metadata.rs), [volume/persistence.rs](src/volume/persistence.rs) | Writing catalog copies in order, choosing a copy, and committing prepared changes. |
-| 7 | [volume/mod.rs](src/volume/mod.rs), [volume/lifecycle.rs](src/volume/lifecycle.rs), [volume/operations.rs](src/volume/operations.rs), [volume/password.rs](src/volume/password.rs) | How `Volume` uses those pieces to create, open, change, and verify a vault. |
+| 7 | [volume/mod.rs](src/volume/mod.rs), [volume/lifecycle.rs](src/volume/lifecycle.rs), [volume/file_lock.rs](src/volume/file_lock.rs), [volume/operations.rs](src/volume/operations.rs), [volume/password.rs](src/volume/password.rs) | How `Volume` uses those pieces to create, open, lock, change, and verify a vault. |
 | 8 | [volume/content.rs](src/volume/content.rs), [volume/reader.rs](src/volume/reader.rs) | The shared authenticated read path, preview readers, and stopping stale readers. |
 | 9 | [volume/path_io.rs](src/volume/path_io.rs), [volume/import.rs](src/volume/import.rs), [volume/extraction.rs](src/volume/extraction.rs), [volume/transport.rs](src/volume/transport.rs) | Local filesystem handling, importing files, extracting plaintext, and transferring encrypted vaults. |
 | 10 | [main.rs](src/main.rs), [cli/mod.rs](src/cli/mod.rs) | The executable entry point, command parsing, and calls into the library. |

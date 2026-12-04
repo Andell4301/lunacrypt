@@ -9,6 +9,7 @@ mod allocator;
 mod chunk_io;
 mod content;
 mod extraction;
+mod file_lock;
 mod file_table;
 mod geometry;
 mod import;
@@ -66,6 +67,7 @@ use crate::{
 /// Several read-only volumes can share a file lock. A writable volume needs the
 /// vault to itself, so another writer can't change the catalog or reuse chunks
 /// while we're working with them. Other applications must respect these locks too.
+/// Each process using the vault must open its own file handle.
 /// Before reporting success, the library waits for the operating system to save
 /// changes to storage. Trying to change a read-only volume returns
 /// [`VaultError::ReadOnly`].
@@ -85,6 +87,7 @@ use crate::{
 /// derivation and file reads or writes on a worker thread to keep the interface
 /// responsive.
 pub struct Volume {
+    _file_lock: file_lock::VaultLock,
     // The open file, shared with readers through Arc.
     file: Arc<File>,
     // A filesystem path or an application-supplied document label.
@@ -200,10 +203,7 @@ impl Volume {
 
 impl Drop for Volume {
     fn drop(&mut self) {
+        // Stop and drain preview reads before dropping the vault's file lock.
         self.reader_session.close();
-        // The readers have now finished any reads already in progress. Just
-        // dropping our file reference might leave a duplicate handle holding
-        // the lock, so explicitly unlock it before this volume goes away.
-        let _ = fs2::FileExt::unlock(self.file.as_ref());
     }
 }

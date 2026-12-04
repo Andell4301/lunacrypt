@@ -5,9 +5,10 @@ use zeroize::Zeroize;
 use crate::errors::VaultError;
 
 pub(crate) const KEY_LEN: usize = 32;
+pub(crate) type SecretKey = ProtectedBytes<KEY_LEN>;
 
-/// Stores a 32-byte key in its own anonymous memory mapping. That asks the OS
-/// for a separate memory region without a file behind it.
+/// Stores a key or a buffer containing key bytes in its own anonymous mapping.
+/// That asks the OS for a separate memory region without a file behind it.
 ///
 /// We lock this memory before writing key bytes, so the OS cannot move this
 /// mapping into ordinary swap space. On Linux, we also require it to be excluded
@@ -20,7 +21,7 @@ pub(crate) const KEY_LEN: usize = 32;
 /// Key A could therefore unlock Key B's memory too. Separate mappings avoid that.
 ///
 /// Rust runs our Drop implementation before dropping the fields, then drops
-/// fields in declaration order. We erase the key first, `_lock` unlocks the
+/// fields in declaration order. We erase the bytes first, `_lock` unlocks the
 /// page next, and `mapping` finally releases the memory. Keep that order.
 ///
 /// These protections cover this mapping, not every temporary key value created
@@ -31,14 +32,14 @@ pub(crate) const KEY_LEN: usize = 32;
 /// - Linux: <https://man7.org/linux/man-pages/man2/mlock.2.html>
 /// - Windows: <https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtuallock>
 /// - macOS/iOS: <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/mlock.2.html>
-pub(crate) struct SecretKey {
+pub(crate) struct ProtectedBytes<const N: usize> {
     _lock: LockGuard,
     mapping: MmapMut,
 }
 
-impl SecretKey {
+impl<const N: usize> ProtectedBytes<N> {
     pub(crate) fn zeroed() -> Result<Self, VaultError> {
-        let mapping = MmapMut::map_anon(KEY_LEN).map_err(|error| {
+        let mapping = MmapMut::map_anon(N).map_err(|error| {
             VaultError::SecretKeyProtection(format!(
                 "cannot allocate protected secret key memory: {error}"
             ))
@@ -60,20 +61,20 @@ impl SecretKey {
         })
     }
 
-    pub(crate) fn expose_secret(&self) -> &[u8; KEY_LEN] {
+    pub(crate) fn expose_secret(&self) -> &[u8; N] {
         self.mapping[..]
             .try_into()
-            .expect("key mappings have a fixed length")
+            .expect("protected mappings have a fixed length")
     }
 
-    pub(crate) fn expose_secret_mut(&mut self) -> &mut [u8; KEY_LEN] {
+    pub(crate) fn expose_secret_mut(&mut self) -> &mut [u8; N] {
         (&mut self.mapping[..])
             .try_into()
-            .expect("key mappings have a fixed length")
+            .expect("protected mappings have a fixed length")
     }
 }
 
-impl Drop for SecretKey {
+impl<const N: usize> Drop for ProtectedBytes<N> {
     fn drop(&mut self) {
         self.mapping[..].zeroize();
     }
@@ -204,7 +205,12 @@ fn dropping_one_key_keeps_the_other_locked_and_excluded_from_core_dumps() {
     let first = SecretKey::zeroed().unwrap();
     let second = SecretKey::zeroed().unwrap();
     drop(first);
-    let address = second.expose_secret().as_ptr() as usize;
+    assert_mapping_is_protected(second.expose_secret());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assert_mapping_is_protected(bytes: &[u8]) {
+    let address = bytes.as_ptr() as usize;
     let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
 
     let mut contains_key = false;
@@ -225,11 +231,11 @@ fn dropping_one_key_keeps_the_other_locked_and_excluded_from_core_dumps() {
 
         if contains_key && line.starts_with("VmFlags:") {
             let flags: Vec<_> = line.split_whitespace().collect();
-            assert!(flags.contains(&"lo"), "key mapping was not locked");
-            assert!(flags.contains(&"dd"), "key mapping allowed core dumps");
+            assert!(flags.contains(&"lo"), "mapping was not locked");
+            assert!(flags.contains(&"dd"), "mapping allowed core dumps");
             return;
         }
     }
 
-    panic!("key mapping was absent from /proc/self/smaps");
+    panic!("mapping was absent from /proc/self/smaps");
 }

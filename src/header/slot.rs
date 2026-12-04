@@ -6,7 +6,7 @@ use sha2::Sha256;
 
 use super::{
     HEADER_SLOT_COUNT, HEADER_SLOT_SIZE,
-    payload::{HeaderPayload, PAYLOAD_LEN},
+    payload::{HeaderBytes, HeaderPayload, PAYLOAD_LEN},
 };
 use crate::{
     Password,
@@ -250,6 +250,12 @@ pub(super) fn decrypt_slot(
     // then derive each attempt's protected encryption key from that result.
     let password_key = parsed.kdf_params.derive_key(password, &parsed.salt)?;
     let aad = header_aad(&parsed.raw, parsed.slot);
+    let tag = parsed.raw[TAG_OFFSET..OUTER_MAC_OFFSET]
+        .try_into()
+        .expect("fixed slice");
+    // The decoded header contains the master key. Decrypt directly into
+    // locked memory and reset the buffer from ciphertext for each attempt.
+    let mut plaintext = HeaderBytes::zeroed()?;
 
     // We want to support both ciphers without storing a readable cipher choice.
     // So the choice stays inside the encrypted payload, and we try both here.
@@ -259,24 +265,25 @@ pub(super) fn decrypt_slot(
     for cipher_id in [CipherId::XChaCha20Poly1305, CipherId::Aes256GcmSiv] {
         let encryption_key = expand_key(&password_key, KeyDomain::HeaderEncryption)?;
         let cipher = Cipher::new(cipher_id, encryption_key);
-        let plaintext = match cipher.decrypt(
+        plaintext
+            .expose_secret_mut()
+            .copy_from_slice(&parsed.raw[CIPHERTEXT_OFFSET..TAG_OFFSET]);
+        match cipher.decrypt_detached(
             &parsed.nonce[..cipher.nonce_size()],
             &aad,
-            &parsed.raw[CIPHERTEXT_OFFSET..OUTER_MAC_OFFSET],
+            plaintext.expose_secret_mut(),
+            tag,
         ) {
-            Ok(plaintext) => plaintext,
+            Ok(()) => {}
             // These fixed-size slices have the lengths this cipher needs.
             // A CryptoError here means authentication failed, so try the other
             // cipher. Key derivation and memory protection errors still escape.
             Err(VaultError::CryptoError(_)) => continue,
             Err(error) => return Err(error),
-        };
+        }
         drop(cipher);
-        let bytes: &[u8; PAYLOAD_LEN] = plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| VaultError::corrupt("invalid encrypted header length"))?;
-        let payload = match HeaderPayload::from_bytes(bytes, parsed.generation) {
+        drop(password_key);
+        let payload = match HeaderPayload::from_bytes(&plaintext, parsed.generation) {
             Ok(payload) => payload,
             Err(VaultError::Corrupt(_)) => return Ok(None),
             Err(error) => return Err(error),
@@ -343,24 +350,19 @@ pub(crate) fn build_slot(
     let encryption_key = expand_key(&password_key, KeyDomain::HeaderEncryption)?;
     drop(password_key);
     let cipher = Cipher::new(payload.fields().cipher_id, encryption_key);
-    let plaintext = payload.to_bytes(generation);
-    let encrypted = cipher
-        .encrypt(
+    let mut encrypted = payload.to_bytes(generation)?;
+    let tag = cipher
+        .encrypt_detached(
             &raw[NONCE_OFFSET..NONCE_OFFSET + cipher.nonce_size()],
             &header_aad(&raw, slot),
-            plaintext.as_slice(),
+            encrypted.expose_secret_mut(),
         )
         .map_err(|_| VaultError::CryptoError("failed to encrypt a header slot".to_string()))?;
-    drop(plaintext);
+    raw[CIPHERTEXT_OFFSET..TAG_OFFSET].copy_from_slice(encrypted.expose_secret());
+    raw[TAG_OFFSET..OUTER_MAC_OFFSET].copy_from_slice(&tag);
+    drop(encrypted);
     drop(cipher);
 
-    if encrypted.len() != PAYLOAD_LEN + TAG_LEN {
-        return Err(VaultError::CryptoError(
-            "header cipher returned an unexpected length".to_string(),
-        ));
-    }
-    raw[CIPHERTEXT_OFFSET..TAG_OFFSET].copy_from_slice(&encrypted[..PAYLOAD_LEN]); // 256-byte encrypted payload.
-    raw[TAG_OFFSET..OUTER_MAC_OFFSET].copy_from_slice(&encrypted[PAYLOAD_LEN..]); // Appended 16-byte authentication tag.
     let mac = outer_mac_bytes(&raw, slot, payload.master_key())?;
     raw[OUTER_MAC_OFFSET..RESERVED_OFFSET].copy_from_slice(&mac);
     Ok(raw)
@@ -391,14 +393,25 @@ mod tests {
             // Open the stored bytes directly with the chosen cipher. A general
             // round trip alone could pass if writing and reading both ignored it.
             let cipher = cipher_for_header(&parsed, &pw, cipher_id);
-            let plaintext = cipher
-                .decrypt(
+            let mut plaintext = HeaderBytes::zeroed().unwrap();
+            plaintext
+                .expose_secret_mut()
+                .copy_from_slice(&raw[CIPHERTEXT_OFFSET..TAG_OFFSET]);
+            cipher
+                .decrypt_detached(
                     &parsed.nonce[..cipher.nonce_size()],
                     &header_aad(&raw, 0),
-                    &raw[CIPHERTEXT_OFFSET..OUTER_MAC_OFFSET],
+                    plaintext.expose_secret_mut(),
+                    raw[TAG_OFFSET..OUTER_MAC_OFFSET].try_into().unwrap(),
                 )
                 .unwrap();
-            assert_eq!(plaintext.as_slice(), payload.to_bytes(1).as_slice());
+            #[cfg(target_os = "linux")]
+            crate::secret_key::assert_mapping_is_protected(plaintext.expose_secret());
+            assert!(
+                HeaderPayload::from_bytes(&plaintext, 1)
+                    .unwrap()
+                    .equivalent(&payload)
+            );
             assert!(
                 decrypt_slot(&parsed, &pw)
                     .unwrap()
@@ -438,19 +451,20 @@ mod tests {
 
             // Make a valid encrypted payload that names the other cipher.
             // Both authentication checks pass, but the two choices disagree.
-            let mut plaintext = payload.to_bytes(1);
-            plaintext[20] = match cipher_id {
+            let mut plaintext = payload.to_bytes(1).unwrap();
+            plaintext.expose_secret_mut()[20] = match cipher_id {
                 CipherId::XChaCha20Poly1305 => CipherId::Aes256GcmSiv.into(),
                 CipherId::Aes256GcmSiv => CipherId::XChaCha20Poly1305.into(),
             };
-            let encrypted = cipher
-                .encrypt(
+            let tag = cipher
+                .encrypt_detached(
                     &parsed.nonce[..cipher.nonce_size()],
                     &header_aad(&raw, 0),
-                    plaintext.as_slice(),
+                    plaintext.expose_secret_mut(),
                 )
                 .unwrap();
-            raw[CIPHERTEXT_OFFSET..OUTER_MAC_OFFSET].copy_from_slice(&encrypted);
+            raw[CIPHERTEXT_OFFSET..TAG_OFFSET].copy_from_slice(plaintext.expose_secret());
+            raw[TAG_OFFSET..OUTER_MAC_OFFSET].copy_from_slice(&tag);
             let mac = outer_mac_bytes(&raw, 0, payload.master_key()).unwrap();
             raw[OUTER_MAC_OFFSET..RESERVED_OFFSET].copy_from_slice(&mac);
             let mismatched = parse_slot(raw, 0).unwrap().unwrap();

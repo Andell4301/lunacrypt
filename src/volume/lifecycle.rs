@@ -1,17 +1,16 @@
 use std::{
     fs::{File, OpenOptions},
     io::{Seek, SeekFrom, Write},
-    ops::{Deref, DerefMut},
     path::Path,
     sync::Arc,
 };
 
-use fs2::FileExt;
 use getrandom::fill;
 
 use super::{
     AccessMode, CreateOptions, VaultLocation, Volume,
     allocator::ChunkAllocator,
+    file_lock::VaultLock,
     file_table::Catalog,
     geometry::{
         MAX_CONTAINER_FILE_BYTES, MAX_DATA_BYTES, MAX_DATA_CHUNKS, validate_chunk_size,
@@ -40,43 +39,6 @@ use crate::{
 
 const RANDOM_FILL_BUFFER_SIZE: usize = 1024 * 1024;
 
-/// We lock the file before all the opening or creation checks have finished.
-/// If a later check fails, this wrapper explicitly unlocks it. Just closing
-/// our handle might leave the lock alive if another handle shares it.
-struct LockedFile(Option<File>);
-
-impl LockedFile {
-    fn into_file(mut self) -> File {
-        self.0.take().expect("locked file has not been transferred")
-    }
-}
-
-impl Deref for LockedFile {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        self.0
-            .as_ref()
-            .expect("locked file has not been transferred")
-    }
-}
-
-impl DerefMut for LockedFile {
-    fn deref_mut(&mut self) -> &mut File {
-        self.0
-            .as_mut()
-            .expect("locked file has not been transferred")
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        if let Some(file) = &self.0 {
-            let _ = FileExt::unlock(file);
-        }
-    }
-}
-
 fn build_ciphers(payload: &HeaderPayload) -> Result<(Cipher, Cipher), VaultError> {
     let id = payload.fields().cipher_id;
     let data_key = expand_key(payload.master_key(), KeyDomain::FileData)?;
@@ -84,7 +46,7 @@ fn build_ciphers(payload: &HeaderPayload) -> Result<(Cipher, Cipher), VaultError
     Ok((Cipher::new(id, data_key), Cipher::new(id, metadata_key)))
 }
 
-fn fill_with_random_bytes(file: &mut File, offset: u64, length: u64) -> Result<(), VaultError> {
+fn fill_with_random_bytes(mut file: &File, offset: u64, length: u64) -> Result<(), VaultError> {
     file.seek(SeekFrom::Start(offset)).map_err(|error| {
         VaultError::from_io("failed to seek while filling the new vault", error)
     })?;
@@ -265,7 +227,8 @@ impl Volume {
     /// The file must be empty and support reading, writing at chosen byte
     /// offsets, and saving writes to storage. It must be a regular file, not a
     /// pipe or device, and support an exclusive lock honored by cooperating
-    /// applications. Append mode is not allowed.
+    /// applications. Open the file without append mode and leave locking to the
+    /// library. Open a fresh file handle in each process using the vault.
     /// The function takes ownership of the handle. The caller controls when
     /// the document becomes visible and should delete it if creation fails.
     /// `display_name` is a nonempty label without control characters.
@@ -338,18 +301,11 @@ impl Volume {
         }
 
         validate_file_access(&file, AccessMode::ReadWrite)?;
-
-        FileExt::try_lock_exclusive(&file)
-            .map_err(|error| VaultError::from_io("failed to lock the new vault", error))?;
-        let mut file = LockedFile(Some(file));
+        let file = Arc::new(file);
+        let file_lock = VaultLock::acquire(&file, AccessMode::ReadWrite)?;
         let initial_metadata = file.metadata().map_err(|error| {
             VaultError::from_io("failed to inspect the new vault backing", error)
         })?;
-        if !initial_metadata.is_file() {
-            return Err(VaultError::FileError(
-                "vault backing must be a regular, seekable file".to_string(),
-            ));
-        }
         if initial_metadata.len() != 0 {
             return Err(VaultError::FileError(
                 "direct vault creation requires an empty file".to_string(),
@@ -374,7 +330,7 @@ impl Volume {
             let fill_len = expected_len
                 .checked_sub(DATA_AREA_OFFSET)
                 .ok_or_else(|| VaultError::corrupt("invalid vault fill geometry"))?;
-            fill_with_random_bytes(&mut file, DATA_AREA_OFFSET, fill_len)?;
+            fill_with_random_bytes(&file, DATA_AREA_OFFSET, fill_len)?;
         }
 
         let payload = HeaderPayload::create(
@@ -419,7 +375,8 @@ impl Volume {
         }
 
         Ok(Self {
-            file: Arc::new(file.into_file()),
+            _file_lock: file_lock,
+            file,
             location,
             access_mode: AccessMode::ReadWrite,
             chunk_size,
@@ -470,9 +427,10 @@ impl Volume {
     ///
     /// The file handle must support reading, writing at chosen byte offsets,
     /// saving writes to storage, and an exclusive lock honored by cooperating
-    /// applications. Append mode is not allowed. If a document provider cannot
-    /// support these operations, import the encrypted vault into the
-    /// application's private storage.
+    /// applications. Open the file without append mode and leave locking to the
+    /// library. Open a fresh file handle in each process using the vault. If a
+    /// document provider cannot support these operations, import the encrypted
+    /// vault into the application's private storage.
     ///
     /// Takes ownership of the handle. `display_name` must be a nonempty label
     /// without control characters. Authentication, repair, and error behavior
@@ -495,6 +453,8 @@ impl Volume {
     ///
     /// Takes ownership of a readable regular file that supports reading at
     /// chosen byte offsets and shared locks honored by cooperating applications.
+    /// Leave locking to the library and open a fresh handle in each process
+    /// using the vault.
     /// `display_name` must be a nonempty label without control characters.
     /// Authentication and error behavior follow
     /// [`Self::open_container_read_only`]; no repair writes are attempted.
@@ -547,21 +507,12 @@ impl Volume {
     ) -> Result<Self, VaultError> {
         validate_password_length(password)?;
         validate_file_access(&file, access_mode)?;
-        match access_mode {
-            AccessMode::ReadOnly => FileExt::try_lock_shared(&file),
-            AccessMode::ReadWrite => FileExt::try_lock_exclusive(&file),
-        }
-        .map_err(|error| VaultError::from_io("failed to acquire the vault lock", error))?;
-        let file = LockedFile(Some(file));
+        let file = Arc::new(file);
+        let file_lock = VaultLock::acquire(&file, access_mode)?;
 
         let file_metadata = file
             .metadata()
             .map_err(|error| VaultError::from_io("failed to inspect the vault", error))?;
-        if !file_metadata.is_file() {
-            return Err(VaultError::FileError(
-                "vault backing must be a regular, seekable file".to_string(),
-            ));
-        }
         let actual_len = file_metadata.len();
         if actual_len < DATA_AREA_OFFSET {
             return Err(VaultError::corrupt("vault is truncated"));
@@ -600,7 +551,8 @@ impl Volume {
         }
         let (data_cipher, metadata_cipher) = build_ciphers(&payload)?;
         let mut volume = Self {
-            file: Arc::new(file.into_file()),
+            _file_lock: file_lock,
+            file,
             location,
             access_mode,
             chunk_size: fields.chunk_size,

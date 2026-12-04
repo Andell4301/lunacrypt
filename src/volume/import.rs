@@ -1,9 +1,9 @@
-use std::{collections::BTreeSet, ffi::OsStr, path::Path};
+use std::{collections::BTreeSet, ffi::OsStr, io, path::Path};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::{
     ambient_authority,
-    fs::{Dir, DirEntry, OpenOptions},
+    fs::{Dir, OpenOptions, ReadDir},
 };
 
 use super::{
@@ -32,12 +32,13 @@ impl Volume {
     /// us to another directory. If a file is replaced with a named pipe while
     /// opening it, the import fails without waiting for pipe input.
     ///
-    /// Directory entries are saved one at a time. On error, newly added entries
-    /// are removed if the vault remains writable; failed cleanup reports
-    /// [`VaultError::CommitUncertain`]. Stopping the process can leave a partial
-    /// import. For document-provider streams, use [`Self::add_file_from_reader`]. Files are
-    /// read as the import proceeds, so avoid changing the source during import
-    /// if all files must reflect the same point in time.
+    /// Directory entries are visited in filesystem order and saved one at a
+    /// time. On error, newly added entries are removed if the vault remains
+    /// writable. Failed cleanup reports [`VaultError::CommitUncertain`]. Stopping
+    /// the process can leave a partial import. For document-provider streams, use
+    /// [`Self::add_file_from_reader`]. Files are read as the import proceeds, so
+    /// avoid changing the source during import if all files must reflect the same
+    /// point in time.
     ///
     /// # Errors
     ///
@@ -53,7 +54,7 @@ impl Volume {
         validate_path(destination)?;
         match open_import_source(source)? {
             ImportSource::Directory(directory) => {
-                add_directory_recursive(self, &directory, source, destination)
+                import_directory(self, directory, source, destination)
             }
             ImportSource::File { mut file, size } => {
                 self.add_file_from_reader(destination, size, &mut file)?;
@@ -160,20 +161,15 @@ fn open_import_source(source: &Path) -> Result<ImportSource, VaultError> {
     }
 }
 
-fn add_directory_recursive(
+fn import_directory(
     volume: &mut Volume,
-    local_directory: &Dir,
+    local_directory: Dir,
     local_display_path: &Path,
     vault_directory: &str,
 ) -> Result<ImportReport, VaultError> {
     let original = volume.list_files()?;
     let original_paths: BTreeSet<&str> = original.iter().map(|entry| entry.path.as_str()).collect();
-    match add_directory_recursive_inner(
-        volume,
-        local_directory,
-        local_display_path,
-        vault_directory,
-    ) {
+    match import_directory_entries(volume, local_directory, local_display_path, vault_directory) {
         Ok(added) => Ok(added),
         Err(import_error) => match rollback_new_paths(volume, &original_paths) {
             Ok(()) => Err(import_error),
@@ -209,9 +205,27 @@ fn rollback_new_paths(
     Ok(())
 }
 
-fn add_directory_recursive_inner(
+struct DirectoryEntries {
+    directory: Dir,
+    entries: ReadDir,
+}
+
+impl DirectoryEntries {
+    fn open(directory: Dir, path: &Path) -> Result<Self, VaultError> {
+        let entries = directory
+            .entries()
+            .map_err(|error| directory_read_error(path, error))?;
+        Ok(Self { directory, entries })
+    }
+}
+
+fn directory_read_error(path: &Path, error: io::Error) -> VaultError {
+    VaultError::FileError(format!("failed to read '{}': {error}", path.display()))
+}
+
+fn import_directory_entries(
     volume: &mut Volume,
-    local_directory: &Dir,
+    local_directory: Dir,
     local_display_path: &Path,
     vault_directory: &str,
 ) -> Result<ImportReport, VaultError> {
@@ -220,39 +234,42 @@ fn add_directory_recursive_inner(
         directories_imported: 1,
         ..ImportReport::default()
     };
-    let mut entries = local_directory
-        .entries()
-        .map_err(|error| {
-            VaultError::FileError(format!(
-                "failed to read '{}': {error}",
-                local_display_path.display()
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            VaultError::FileError(format!(
-                "failed to read '{}': {error}",
-                local_display_path.display()
-            ))
-        })?;
-    entries.sort_by_key(DirEntry::file_name);
+    let mut local_path = local_display_path.to_path_buf();
+    let mut vault_path = vault_directory.to_string();
+    // Keep only the open directories and iterators along the current path.
+    // Reading ahead would allocate space for unprocessed siblings, and recursion
+    // would put one stack frame on the caller's stack for each path component.
+    let mut directories = vec![DirectoryEntries::open(local_directory, &local_path)?];
 
-    for entry in entries {
-        let local_child = local_display_path.join(entry.file_name());
+    while let Some(current) = directories.last_mut() {
+        let Some(entry) = current.entries.next() else {
+            directories.pop();
+            if !directories.is_empty() {
+                local_path.pop();
+                let parent_len = vault_path
+                    .rfind('/')
+                    .expect("a child directory has a vault parent");
+                vault_path.truncate(parent_len);
+            }
+            continue;
+        };
+        let entry = entry.map_err(|error| directory_read_error(&local_path, error))?;
+        let filename = entry.file_name();
+        let local_child = local_path.join(&filename);
         let file_type = entry.file_type().map_err(|error| {
             VaultError::FileError(format!(
                 "failed to inspect '{}': {error}",
                 local_child.display()
             ))
         })?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+        let Some(name) = filename.to_str() else {
             return Err(VaultError::FileError(format!(
                 "'{}' has a non-UTF-8 filename",
                 local_child.display()
             )));
         };
-        let name = normalize_vault_path(&name);
-        let vault_child = format!("{vault_directory}/{name}");
+        let name = normalize_vault_path(name);
+        let vault_child = format!("{vault_path}/{name}");
         if file_type.is_symlink() {
             return Err(VaultError::FileError(format!(
                 "symbolic link '{}' was not imported",
@@ -260,16 +277,15 @@ fn add_directory_recursive_inner(
             )));
         }
         if file_type.is_dir() {
-            let directory =
-                open_directory_nofollow(local_directory, &entry.file_name(), &local_child)?;
-            let nested =
-                add_directory_recursive_inner(volume, &directory, &local_child, &vault_child)?;
-            report.files_imported += nested.files_imported;
-            report.directories_imported += nested.directories_imported;
-            report.bytes_imported += nested.bytes_imported;
+            let directory = open_directory_nofollow(&current.directory, &filename, &local_child)?;
+            volume.mkdir(&vault_child)?;
+            directories.push(DirectoryEntries::open(directory, &local_child)?);
+            local_path = local_child;
+            vault_path = vault_child;
+            report.directories_imported += 1;
         } else if file_type.is_file() {
             let (mut file, size) =
-                open_regular_file_nofollow(local_directory, &entry.file_name(), &local_child)?;
+                open_regular_file_nofollow(&current.directory, &filename, &local_child)?;
             volume.add_file_from_reader(&vault_child, size, &mut file)?;
             report.files_imported += 1;
             report.bytes_imported += size;

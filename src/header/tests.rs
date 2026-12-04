@@ -67,8 +67,8 @@ fn header_copies_with_the_same_update_number_must_choose_the_same_cipher() {
     let kdf = KdfParams::for_tests();
     let payload = HeaderPayload::create(CipherId::XChaCha20Poly1305, 4096, 100, 256).unwrap();
     let first = build_slot(0, 1, &pw, kdf, &payload).unwrap();
-    let mut bytes = payload.to_bytes(1);
-    bytes[20] = CipherId::Aes256GcmSiv.into();
+    let mut bytes = payload.to_bytes(1).unwrap();
+    bytes.expose_secret_mut()[20] = CipherId::Aes256GcmSiv.into();
     let other_payload = HeaderPayload::from_bytes(&bytes, 1).unwrap();
     let second = build_slot(1, 1, &pw, kdf, &other_payload).unwrap();
     write_slot(&file, 0, &first).unwrap();

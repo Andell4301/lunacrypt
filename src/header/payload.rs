@@ -1,13 +1,17 @@
 use getrandom::fill;
-use zeroize::Zeroizing;
 
 use super::{CONTAINER_ID_LEN, DATA_AREA_OFFSET};
-use crate::{cipher::CipherId, errors::VaultError, secret_key::SecretKey};
+use crate::{
+    cipher::CipherId,
+    errors::VaultError,
+    secret_key::{ProtectedBytes, SecretKey},
+};
 
 const PAYLOAD_MAGIC: [u8; 8] = *b"LUNAPAY1";
 const PAYLOAD_VERSION: u16 = 1;
 const PAYLOAD_MIN_VERSION: u16 = 1;
 pub(super) const PAYLOAD_LEN: usize = 256;
+pub(super) type HeaderBytes = ProtectedBytes<PAYLOAD_LEN>;
 
 /// The copyable fields of the header, separate from the protected master key.
 /// Includes:
@@ -82,8 +86,9 @@ impl HeaderPayload {
             && self.master_key.expose_secret() == other.master_key.expose_secret()
     }
 
-    pub(super) fn to_bytes(&self, generation: u64) -> Box<Zeroizing<[u8; PAYLOAD_LEN]>> {
-        let mut bytes = Box::new(Zeroizing::new([0u8; PAYLOAD_LEN]));
+    pub(super) fn to_bytes(&self, generation: u64) -> Result<HeaderBytes, VaultError> {
+        let mut buffer = HeaderBytes::zeroed()?;
+        let bytes = buffer.expose_secret_mut();
         bytes[0..8].copy_from_slice(&PAYLOAD_MAGIC);
         bytes[8..10].copy_from_slice(&PAYLOAD_VERSION.to_be_bytes());
         bytes[10..12].copy_from_slice(&PAYLOAD_MIN_VERSION.to_be_bytes());
@@ -97,13 +102,14 @@ impl HeaderPayload {
         // bytes 52..60 are flags and are currently zero.
         bytes[60..76].copy_from_slice(&self.fields.container_id);
         bytes[76..108].copy_from_slice(self.master_key.expose_secret());
-        bytes
+        Ok(buffer)
     }
 
     pub(super) fn from_bytes(
-        bytes: &[u8; PAYLOAD_LEN],
+        buffer: &HeaderBytes,
         expected_generation: u64,
     ) -> Result<Self, VaultError> {
+        let bytes = buffer.expose_secret();
         if bytes[0..8] != PAYLOAD_MAGIC {
             return Err(VaultError::corrupt("invalid encrypted header magic"));
         }
@@ -197,8 +203,11 @@ mod tests {
         ] {
             payload.fields.cipher_id = cipher_id;
             expected[20] = encoded_cipher_id;
-            assert_eq!(**payload.to_bytes(9), expected);
-            let decoded = HeaderPayload::from_bytes(&expected, 9).unwrap();
+            let encoded = payload.to_bytes(9).unwrap();
+            #[cfg(target_os = "linux")]
+            crate::secret_key::assert_mapping_is_protected(encoded.expose_secret());
+            assert_eq!(encoded.expose_secret(), &expected);
+            let decoded = HeaderPayload::from_bytes(&encoded, 9).unwrap();
             assert!(decoded.equivalent(&payload));
         }
     }
@@ -207,7 +216,7 @@ mod tests {
     fn payload_decoding_rejects_invalid_fields() {
         for cipher_id in crate::test_support::TEST_CIPHERS {
             let payload = HeaderPayload::create(cipher_id, 4096, 100, 256).unwrap();
-            let original = payload.to_bytes(1);
+            let mut bytes = payload.to_bytes(1).unwrap();
             for (offset, value) in [
                 (20, 0),   // Missing algorithm marker.
                 (20, 3),   // Unknown algorithm.
@@ -218,11 +227,11 @@ mod tests {
                 (52, 1),   // Unsupported flags.
                 (108, 1),  // Padding.
             ] {
-                let mut bytes = original.clone();
-                bytes[offset] = value;
+                let original = std::mem::replace(&mut bytes.expose_secret_mut()[offset], value);
                 assert!(HeaderPayload::from_bytes(&bytes, 1).is_err());
+                bytes.expose_secret_mut()[offset] = original;
             }
-            assert!(HeaderPayload::from_bytes(&original, 2).is_err());
+            assert!(HeaderPayload::from_bytes(&bytes, 2).is_err());
         }
     }
 }

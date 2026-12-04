@@ -9,7 +9,7 @@ use super::create_test_vault;
 use super::{TEST_CIPHERS, TestPath, create_test_vault_with_cipher, password};
 #[cfg(unix)]
 use crate::volume::import::{open_directory_nofollow, open_regular_file_nofollow};
-use crate::{VaultError, Volume};
+use crate::{CreateOptions, VaultError, Volume, kdf::KdfParams};
 
 #[test]
 fn import_supports_files_and_folders_and_normalizes_names_for_both_ciphers() {
@@ -172,6 +172,43 @@ fn finding_a_symbolic_link_undoes_all_files_and_folders_added_by_the_import() {
         b"preexisting plaintext"
     );
     assert!(volume.stat("incoming").is_err());
+}
+
+#[test]
+fn import_rolls_back_when_the_first_file_fits_but_the_second_does_not() {
+    for cipher in TEST_CIPHERS {
+        let root = TestPath::directory("local-import-full-vault");
+        let source = root.path.join("source");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("first.txt"), b"first").unwrap();
+        std::fs::write(source.join("nested/second.txt"), b"second").unwrap();
+
+        let mut volume = Volume::create_container_with_kdf_and_options(
+            &root.path.join("vault.luna"),
+            &password(b"test password"),
+            4096,
+            4096,
+            CreateOptions {
+                cipher,
+                ..CreateOptions::default()
+            },
+            KdfParams::for_tests(),
+        )
+        .unwrap();
+        volume.mkdir("existing").unwrap();
+        let original_files = volume.list_files().unwrap();
+
+        let error = volume
+            .import_path(&source, "existing/incoming")
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            VaultError::FileError(message) if message.contains("contiguous free space")
+        ));
+        assert_eq!(volume.list_files().unwrap(), original_files);
+        assert_eq!(volume.info().unwrap().free_space, 4096);
+    }
 }
 
 #[cfg(unix)]

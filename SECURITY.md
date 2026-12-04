@@ -144,20 +144,24 @@ people should set storage quotas and I/O timeouts.
 
 Different ways of reading or writing files have different failure behavior:
 
-- A preview read into a supplied buffer erases that buffer on failure.
+- Preview `read_at`, cursor `read`, and cursor `read_exact` erase the supplied
+  buffer on failure. A cursor exact read that reaches EOF early also erases
+  the buffer.
 - `extract_file_to_writer` can leave an already verified prefix in the caller's
   output if a later chunk fails.
 - Filesystem extraction writes each file to a temporary file and makes it
   visible at its final path only after the whole file authenticates. Extracting
   a directory tree can leave completed files and directories after a later error.
-- Recursive local imports try to roll back after ordinary errors. The whole
-  tree is not one transaction, so an interruption can leave a partial import.
+- Local directory imports read entries one at a time and try to roll back
+  after ordinary errors. An interruption can leave a partial import.
 
 ## Memory handling
 
 Raw keys get their own memory regions, with no file behind them. This includes
 the master key, Argon2 and HKDF output keys, and keys used for encryption and
-preview readers. Each region follows this order:
+preview readers. The plaintext header payload also contains the master key.
+We encrypt and decrypt it directly in a protected region. Each region follows
+this order:
 
 ```text
 Allocate memory -> Lock it -> Write key bytes -> Use key -> Wipe it -> Unlock and release it
@@ -191,11 +195,10 @@ capacity when dropped. `FileInfo` wipes its owned path and file metadata.
 The CLI avoids extra full copies of the password and releases its input after
 use. Preview-reader `Debug` output leaves out the filename.
 
-**Only key regions are locked.** Passwords, the Argon2 workspace, plaintext,
-and catalog memory can still be swapped or included in dumps. The protections
-also do not cover compiler-made stack or register copies, temporary values in
-password-input or Unicode-normalization libraries, hibernation, or the host's
-crash reporting.
+Passwords, the Argon2 workspace, file plaintext, and catalog memory can still
+be swapped or included in dumps. The protections also do not cover
+compiler-made stack or register copies, temporary values in password-input or
+Unicode-normalization libraries, hibernation, or the host's crash reporting.
 
 Callers need to manage their own copies, including GUI and stream buffers.
 Growing a vector or string can release an old allocation without wiping it.
@@ -214,9 +217,10 @@ Start worker processes before opening vaults, or have the child promptly call
 ## Filesystem and platform requirements
 
 Vault locks coordinate applications that respect them. Their enforcement varies
-by platform, and they do not replace filesystem permissions. If you provide a
-file handle, do not retain copies that seek, truncate, write, or change its flags
-while the library is using it.
+by platform, and they do not replace filesystem permissions. Each process that
+uses a vault must open its own handle. Leave locking to the library. While a vault
+is open, any copy of a supplied handle held by the application must not seek,
+truncate, write, lock, unlock, or change its flags.
 
 Use private application directories or other protected destinations. The library
 holds parent-directory handles so replacing an ancestor path cannot redirect

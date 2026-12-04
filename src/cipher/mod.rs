@@ -101,9 +101,6 @@ impl Cipher {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, VaultError> {
-        if nonce.len() != self.nonce_size() {
-            return Err(VaultError::CryptoError("invalid nonce length".to_string()));
-        }
         let capacity = plaintext
             .len()
             .checked_add(TAG_SIZE)
@@ -114,30 +111,44 @@ impl Cipher {
         // plaintext there. Zeroizing can only wipe the allocation it still owns.
         let mut buffer = Zeroizing::new(Vec::with_capacity(capacity));
         buffer.extend_from_slice(plaintext);
+        let tag = self.encrypt_detached(nonce, aad, buffer.as_mut_slice())?;
+        buffer.extend_from_slice(&tag);
 
+        // The buffer now holds only ciphertext and its tag. Take its Vec out
+        // without copying; the empty Zeroizing wrapper can then be dropped.
+        Ok(std::mem::take(&mut *buffer))
+    }
+
+    /// Encrypts directly in the caller's buffer, which can hold protected keys.
+    pub(crate) fn encrypt_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; TAG_SIZE], VaultError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(VaultError::CryptoError("invalid nonce length".to_string()));
+        }
         // The original key stays in its locked mapping. The library borrows it
         // to build temporary cipher state for this call, instead of us keeping
         // that state between calls. SecretKey's lock does not cover those
         // temporary values.
         match self.id {
             CipherId::XChaCha20Poly1305 => XChaCha20Poly1305::new(self.key.expose_secret().into())
-                .encrypt_in_place(
+                .encrypt_inout_detached(
                     <&XNonce>::try_from(nonce).expect("nonce length was checked"),
                     aad,
-                    &mut *buffer,
+                    buffer.into(),
                 ),
             CipherId::Aes256GcmSiv => Aes256GcmSiv::new(self.key.expose_secret().into())
-                .encrypt_in_place(
+                .encrypt_inout_detached(
                     <&AesNonce>::try_from(nonce).expect("nonce length was checked"),
                     aad,
-                    &mut *buffer,
+                    buffer.into(),
                 ),
         }
-        .map_err(|_| VaultError::CryptoError("encryption failed".to_string()))?;
-
-        // The buffer now holds only ciphertext and its tag. Take its Vec out
-        // without copying; the empty Zeroizing wrapper can then be dropped.
-        Ok(std::mem::take(&mut *buffer))
+        .map(Into::into)
+        .map_err(|_| VaultError::CryptoError("encryption failed".to_string()))
     }
 
     pub(crate) fn decrypt(
@@ -146,33 +157,49 @@ impl Cipher {
         aad: &[u8],
         ciphertext: &[u8],
     ) -> Result<Plaintext, VaultError> {
-        // Even an empty plaintext needs a tag, so shorter input cannot be valid.
-        if nonce.len() != self.nonce_size() || ciphertext.len() < TAG_SIZE {
-            return Err(VaultError::CryptoError("decryption failed".to_string()));
-        }
+        let (ciphertext, tag) = ciphertext
+            .split_last_chunk::<TAG_SIZE>()
+            .ok_or_else(|| VaultError::CryptoError("decryption failed".to_string()))?;
 
         // AES-GCM-SIV has to decrypt before it can check the tag. Give the
         // buffer its cleanup wrapper now, so temporary plaintext is also
         // erased if the operation fails or unwinds.
         let mut buffer = Zeroizing::new(ciphertext.to_vec());
-        match self.id {
-            CipherId::XChaCha20Poly1305 => XChaCha20Poly1305::new(self.key.expose_secret().into())
-                .decrypt_in_place(
-                    <&XNonce>::try_from(nonce).expect("nonce length was checked"),
-                    aad,
-                    &mut *buffer,
-                ),
-            CipherId::Aes256GcmSiv => Aes256GcmSiv::new(self.key.expose_secret().into())
-                .decrypt_in_place(
-                    <&AesNonce>::try_from(nonce).expect("nonce length was checked"),
-                    aad,
-                    &mut *buffer,
-                ),
-        }
-        .map_err(|_| VaultError::CryptoError("decryption failed".to_string()))?;
+        self.decrypt_detached(nonce, aad, buffer.as_mut_slice(), tag)?;
 
         // Keep the wrapper around the plaintext so it is erased when dropped.
         Ok(buffer)
+    }
+
+    /// Decrypts directly in the caller's buffer. The caller must protect and
+    /// wipe the buffer as plaintext, even if authentication fails.
+    pub(crate) fn decrypt_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; TAG_SIZE],
+    ) -> Result<(), VaultError> {
+        if nonce.len() != self.nonce_size() {
+            return Err(VaultError::CryptoError("decryption failed".to_string()));
+        }
+        match self.id {
+            CipherId::XChaCha20Poly1305 => XChaCha20Poly1305::new(self.key.expose_secret().into())
+                .decrypt_inout_detached(
+                    <&XNonce>::try_from(nonce).expect("nonce length was checked"),
+                    aad,
+                    buffer.into(),
+                    tag.into(),
+                ),
+            CipherId::Aes256GcmSiv => Aes256GcmSiv::new(self.key.expose_secret().into())
+                .decrypt_inout_detached(
+                    <&AesNonce>::try_from(nonce).expect("nonce length was checked"),
+                    aad,
+                    buffer.into(),
+                    tag.into(),
+                ),
+        }
+        .map_err(|_| VaultError::CryptoError("decryption failed".to_string()))
     }
 
     /// Returns 24 bytes so both ciphers fit the same stored record layout.

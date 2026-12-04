@@ -178,6 +178,67 @@ fn readers_can_share_a_vault_but_cannot_overlap_a_writer() {
     assert!(Volume::open_container(&vault_path.path, &password(b"test password")).is_ok());
 }
 
+#[test]
+fn cloned_handles_respect_the_writable_volume_lock() {
+    for cipher in TEST_CIPHERS {
+        let backing = TestPath::file("writable-supplied-lock");
+        let volume = create_test_vault_with_cipher(&backing.path, cipher);
+        let pw = password(b"test password");
+        let display_name = "vault.luna";
+        let probe = std::fs::File::open(&backing.path).unwrap();
+
+        let reader = Volume::open_container_file_read_only(
+            volume.file.try_clone().unwrap(),
+            display_name,
+            &pw,
+        );
+        assert!(matches!(reader, Err(VaultError::FileError(_))));
+        assert!(fs2::FileExt::try_lock_shared(&probe).is_err());
+
+        let writer =
+            Volume::open_container_file(volume.file.try_clone().unwrap(), display_name, &pw);
+        assert!(matches!(writer, Err(VaultError::FileError(_))));
+        assert!(fs2::FileExt::try_lock_shared(&probe).is_err());
+
+        drop(volume);
+        fs2::FileExt::try_lock_shared(&probe).unwrap();
+    }
+}
+
+#[test]
+fn cloned_read_only_handles_hold_the_lock_until_the_last_reader_closes() {
+    for cipher in TEST_CIPHERS {
+        let backing = TestPath::file("shared-supplied-lock");
+        drop(create_test_vault_with_cipher(&backing.path, cipher));
+        let file = std::fs::File::open(&backing.path).unwrap();
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backing.path)
+            .unwrap();
+        let pw = password(b"test password");
+        let display_name = "vault.luna";
+        let first =
+            Volume::open_container_file_read_only(file.try_clone().unwrap(), display_name, &pw)
+                .unwrap();
+        let rejected = Volume::open_container_file_read_only(
+            file.try_clone().unwrap(),
+            display_name,
+            &password(b"wrong password"),
+        );
+        assert!(matches!(rejected, Err(VaultError::CryptoError(_))));
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+
+        let second =
+            Volume::open_container_file_read_only(file.try_clone().unwrap(), display_name, &pw)
+                .unwrap();
+        drop(first);
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        drop(second);
+        fs2::FileExt::try_lock_exclusive(&probe).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn closing_the_volume_releases_its_lock_even_if_a_file_handle_copy_remains() {
