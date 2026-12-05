@@ -160,6 +160,24 @@ This creates a vault with at least 64 MiB for file contents and 64 KiB chunks.
 `create_container_with_options`, set `CreateOptions::cipher` to
 `CipherId::Aes256GcmSiv` for AES or `CipherId::Cascade` for both ciphers.
 
+Applications can choose the Argon2id memory cost in KiB, pass count, and lane
+count at creation. This example uses 128 MiB, four passes, and four lanes.
+
+```no_run
+# use lunacrypt::{CreateOptions, KdfParams, Password, VaultError, Volume};
+# fn create_vault(path: &std::path::Path, password: &Password) -> Result<Volume, VaultError> {
+let params = KdfParams::argon2id(128 * 1024, 4, 4)?;
+Volume::create_container_with_kdf_and_options(
+    path, password, 64 * 1024 * 1024, 64 * 1024, CreateOptions::default(), params,
+)
+# }
+```
+
+Use `create_container_on_file_with_kdf_and_options` with an app-supplied file.
+Opening reads the settings from the vault. Call `Volume::kdf_params` to inspect
+them, or `Volume::change_password_with_kdf` to update them. `change_password`
+uses the vault's current settings.
+
 | What you need | API |
 | --- | --- |
 | Import a local file or folder | `Volume::import_path` |

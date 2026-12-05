@@ -108,6 +108,47 @@ fn authenticated_header_copies_must_agree_on_the_format_across_password_changes(
 }
 
 #[test]
+fn authenticated_header_copies_at_the_same_generation_must_agree_on_kdf_settings() {
+    let pw = password(b"example password");
+    let original_kdf = KdfParams::for_tests();
+    let updated_kdf = KdfParams::Argon2id {
+        memory_cost: 8 * 1024,
+        time_cost: 2,
+        parallelism: 1,
+    };
+    for cipher_id in TEST_CIPHERS {
+        let (_path, file) = temp_file();
+        let payload = HeaderPayload::create(cipher_id, 4096, 100, 256).unwrap();
+        let first = build_slot(0, 1, &pw, original_kdf, &payload).unwrap();
+        write_slot(&file, 0, &first).unwrap();
+        let conflicting = build_slot(1, 1, &pw, updated_kdf, &payload).unwrap();
+        write_slot(&file, 1, &conflicting).unwrap();
+        assert!(
+            matches!(open_pair(&file, &pw), Err(VaultError::Corrupt(message)) if message.contains("password derivation settings"))
+        );
+
+        let newer = build_slot(1, 2, &pw, updated_kdf, &payload).unwrap();
+        write_slot(&file, 1, &newer).unwrap();
+        let opened = open_pair(&file, &pw).unwrap();
+        assert_eq!(opened.generation, 2);
+        assert_eq!(opened.kdf_params, updated_kdf);
+        assert_eq!(opened.healthy_slots, [false, true]);
+        repair_pair(
+            &file,
+            &pw,
+            opened.generation,
+            &opened.payload,
+            opened.kdf_params,
+            opened.healthy_slots,
+        )
+        .unwrap();
+        let repaired = open_pair(&file, &pw).unwrap();
+        assert_eq!(repaired.kdf_params, updated_kdf);
+        assert_eq!(repaired.healthy_slots, [true, true]);
+    }
+}
+
+#[test]
 fn header_copies_use_different_salts_and_nonces() {
     let pw = password(b"example password");
     let payload = HeaderPayload::create(CipherId::XChaCha20Poly1305, 4096, 100, 256).unwrap();

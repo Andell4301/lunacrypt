@@ -73,8 +73,11 @@ produce the same output, so we can derive these keys again instead of storing
 them all in the vault.
 
 Changing the password encrypts the header payload again with keys derived from
-the new password. The master key stays the same, so we don't have to encrypt all
-the files again. An old vault backup still works with its old password.
+the new password. The library uses the Argon2id settings from the authenticated
+header unless the caller supplies new ones. Both copies at the same generation
+must agree on those settings. The master key stays the same, so we don't have
+to encrypt all the files again. An old vault backup still works with its old
+password.
 
 The public password-derivation settings are checked before allocating Argon2's
 work memory. Otherwise, someone could edit a header to ask for unreasonable

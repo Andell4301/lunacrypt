@@ -58,6 +58,7 @@ use crate::{
     cipher::Cipher,
     errors::VaultError,
     header::{CONTAINER_ID_LEN, HeaderPayload},
+    kdf::KdfParams,
 };
 
 /// An open vault for reading files and, when allowed, making changes.
@@ -117,6 +118,7 @@ pub struct Volume {
     header_payload: HeaderPayload,
     // The header's update number; increases when the password changes.
     header_generation: u64,
+    kdf_params: KdfParams,
     // The file catalog, checked for damage or tampering when opened.
     catalog: Catalog,
     // Tracks unused file-data chunks and finds space for new files.

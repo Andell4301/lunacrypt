@@ -11,11 +11,34 @@ pub mod hkdf;
 mod params;
 
 use argon2::{Argon2Kdf, validate_argon2_costs};
-pub(crate) use params::{KDF_PARAMS_LEN, KdfParams};
+pub(crate) use params::KDF_PARAMS_LEN;
+pub use params::KdfParams;
 
 pub const MAX_PASSWORD_LEN: usize = 4096;
 
 impl KdfParams {
+    /// Sets the Argon2id memory cost in KiB, the number of passes over that
+    /// memory, and the number of lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KdfError`] if the memory cost is outside
+    /// 8,192–131,072 KiB, the pass count is outside 1–6, or the lane count is
+    /// outside 1–8. All bounds are inclusive.
+    pub fn argon2id(
+        memory_cost_kib: u32,
+        time_cost: u32,
+        parallelism: u32,
+    ) -> Result<Self, VaultError> {
+        let params = Self::Argon2id {
+            memory_cost: memory_cost_kib,
+            time_cost,
+            parallelism,
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
     pub(crate) fn validate(self) -> Result<(), VaultError> {
         match self {
             Self::Argon2id {
@@ -81,6 +104,25 @@ pub fn validate_password_length(password: &Password) -> Result<(), VaultError> {
 mod tests {
     use super::*;
     use crate::test_support::password;
+
+    #[test]
+    fn argon2id_settings_enforce_the_supported_bounds() {
+        assert!(KdfParams::argon2id(8192, 1, 1).is_ok());
+        assert!(KdfParams::argon2id(131_072, 6, 8).is_ok());
+        for (memory, passes, lanes) in [
+            (8191, 3, 4),
+            (131_073, 3, 4),
+            (65_536, 0, 4),
+            (65_536, 7, 4),
+            (65_536, 3, 0),
+            (65_536, 3, 9),
+        ] {
+            assert!(matches!(
+                KdfParams::argon2id(memory, passes, lanes),
+                Err(VaultError::KdfError(_))
+            ));
+        }
+    }
 
     /// Check our wrapper against known output from the Argon2 library's tests.
     /// Accidentally selecting Argon2i could still produce the same answer on

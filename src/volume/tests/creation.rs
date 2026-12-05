@@ -1,13 +1,12 @@
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom},
 };
 
 use super::{TEST_CIPHERS, TestPath, password};
 use crate::{
-    CreateOptions, MIN_METADATA_CAPACITY, VaultError, Volume,
+    CreateOptions, KdfParams, MIN_METADATA_CAPACITY, VaultError, Volume,
     header::DATA_AREA_OFFSET,
-    kdf::KdfParams,
     volume::{chunk_io::record_size, metadata::METADATA_COPY_COUNT},
 };
 
@@ -31,6 +30,60 @@ fn creating_a_vault_does_not_replace_an_existing_file() {
         .is_err()
     );
     assert_eq!(std::fs::read(&existing.path).unwrap(), b"sentinel");
+}
+
+#[test]
+fn custom_password_derivation_settings_survive_both_creation_paths() {
+    let password = password(b"test password");
+    let params = KdfParams::argon2id(9 * 1024, 1, 2).unwrap();
+    for cipher in TEST_CIPHERS {
+        let options = CreateOptions {
+            cipher,
+            metadata_capacity: Some(MIN_METADATA_CAPACITY),
+            ..CreateOptions::default()
+        };
+        for supplied in [false, true] {
+            let backing = TestPath::file("custom-kdf-create");
+            let volume = if supplied {
+                Volume::create_container_on_file_with_kdf_and_options(
+                    backing.create_file(),
+                    "vault.luna",
+                    &password,
+                    4096,
+                    4096,
+                    options,
+                    params,
+                )
+            } else {
+                Volume::create_container_with_kdf_and_options(
+                    &backing.path,
+                    &password,
+                    4096,
+                    4096,
+                    options,
+                    params,
+                )
+            }
+            .unwrap();
+            assert_eq!(volume.kdf_params().unwrap(), params);
+            drop(volume);
+
+            let reopened = if supplied {
+                Volume::open_container_file_read_only(
+                    File::open(&backing.path).unwrap(),
+                    "vault.luna",
+                    &password,
+                )
+            } else {
+                Volume::open_container_read_only(&backing.path, &password)
+            }
+            .unwrap();
+            assert_eq!(reopened.kdf_params().unwrap(), params);
+            let info = reopened.info().unwrap();
+            assert_eq!(info.cipher, cipher);
+            assert!(!info.redundancy_degraded);
+        }
+    }
 }
 
 #[test]

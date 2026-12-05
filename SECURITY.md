@@ -37,14 +37,17 @@ stores filenames, file locations, and other metadata.
 
 The password has a different job. Argon2id turns it into a key, from which we
 derive the key that encrypts the header containing the master key. The defaults
-are 64 MiB of memory, three passes, and four lanes. The stored Argon2 settings
-are public, so they are checked against limits before allocating its work memory.
-An edited header cannot request arbitrary amounts of memory or computation.
+are 64 MiB of memory, three passes, and four lanes. Library callers can choose
+settings within the supported ranges of 8–128 MiB, one to six passes, and one to
+eight lanes. Lower memory and pass counts reduce the cost of offline password
+guesses. The stored Argon2 settings are public and checked against those limits
+before allocating work memory. An edited header cannot request arbitrary
+amounts of memory or computation.
 
 Changing the password encrypts the same master key under a new password-derived
-key. It does not replace the master key or re-encrypt the files. Someone who can
-recover the master key from an old backup can still use that key; changing the
-password does not revoke that access.
+key. The operation uses the vault's current Argon2id settings unless the caller
+supplies new ones. Someone who recovers the master key from an old backup can
+still use it after the password or settings change.
 
 ### Single-cipher vaults (format 1)
 

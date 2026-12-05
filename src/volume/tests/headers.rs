@@ -3,10 +3,9 @@ use super::{
     read_file_bytes,
 };
 use crate::{
-    CipherId, VaultError, Volume,
-    header::{HEADER_SLOT_COUNT, HEADER_SLOT_SIZE, build_slot, write_slot},
+    CipherId, KdfParams, VaultError, Volume,
+    header::{HEADER_SLOT_COUNT, HEADER_SLOT_SIZE, build_slot, open_pair, write_slot},
     io::read_exact_at,
-    kdf::KdfParams,
 };
 
 fn assert_header_format_version(volume: &Volume, expected: [u8; 2]) {
@@ -20,6 +19,8 @@ fn assert_header_format_version(volume: &Volume, expected: [u8; 2]) {
 
 #[test]
 fn password_changes_keep_file_contents_even_if_only_one_header_copy_is_updated() {
+    let updated_params = KdfParams::argon2id(9 * 1024, 1, 2).unwrap();
+    let interrupted_params = KdfParams::argon2id(8 * 1024, 1, 3).unwrap();
     for (cipher, version) in [
         (CipherId::XChaCha20Poly1305, [0, 1]),
         (CipherId::Aes256GcmSiv, [0, 1]),
@@ -36,13 +37,17 @@ fn password_changes_keep_file_contents_even_if_only_one_header_copy_is_updated()
         assert_header_format_version(&volume, version);
         let new_password = password(b"new test password");
         volume
-            .change_password_with_kdf(&new_password, KdfParams::for_tests())
+            .change_password_with_kdf(&new_password, updated_params)
             .unwrap();
+        assert_eq!(volume.kdf_params().unwrap(), updated_params);
         assert_header_format_version(&volume, version);
         drop(volume);
         assert!(Volume::open_container_read_only(&vault_path.path, &original_password).is_err());
         let reopened = Volume::open_container(&vault_path.path, &new_password).unwrap();
-        assert_eq!(reopened.info().unwrap().cipher, cipher);
+        let info = reopened.info().unwrap();
+        assert_eq!(info.cipher, cipher);
+        assert!(!info.redundancy_degraded);
+        assert_eq!(reopened.kdf_params().unwrap(), updated_params);
         assert_eq!(
             reopened.extract_file("secret.txt").unwrap().as_slice(),
             b"secret"
@@ -55,7 +60,7 @@ fn password_changes_keep_file_contents_even_if_only_one_header_copy_is_updated()
             slot,
             next_generation,
             &third_password,
-            KdfParams::for_tests(),
+            interrupted_params,
             &reopened.header_payload,
         )
         .unwrap();
@@ -66,19 +71,43 @@ fn password_changes_keep_file_contents_even_if_only_one_header_copy_is_updated()
         assert!(Volume::open_container_read_only(&vault_path.path, &new_password).is_err());
         let degraded = Volume::open_container_read_only(&vault_path.path, &third_password).unwrap();
         assert!(degraded.info().unwrap().redundancy_degraded);
+        assert_eq!(degraded.kdf_params().unwrap(), interrupted_params);
         drop(degraded);
         let recovered = Volume::open_container(&vault_path.path, &third_password).unwrap();
         let info = recovered.info().unwrap();
         assert_eq!(info.cipher, cipher);
         assert!(!info.redundancy_degraded);
+        assert_eq!(recovered.kdf_params().unwrap(), interrupted_params);
         assert_header_format_version(&recovered, version);
         assert_eq!(
             recovered.extract_file("secret.txt").unwrap().as_slice(),
             b"secret"
         );
+        let headers = open_pair(&recovered.file, &third_password).unwrap();
+        assert_eq!(headers.healthy_slots, [true; HEADER_SLOT_COUNT]);
+        assert_eq!(headers.kdf_params, interrupted_params);
         drop(recovered);
         assert!(Volume::open_container_read_only(&vault_path.path, &new_password).is_err());
     }
+}
+
+#[test]
+fn changing_only_the_password_keeps_custom_derivation_settings() {
+    let vault_path = TestPath::file("password-change-preserves-kdf");
+    let mut volume = create_test_vault(&vault_path.path);
+    let params = KdfParams::argon2id(9 * 1024, 1, 2).unwrap();
+    volume
+        .change_password_with_kdf(&password(b"second password"), params)
+        .unwrap();
+
+    let third_password = password(b"third password");
+    volume.change_password(&third_password).unwrap();
+    assert_eq!(volume.kdf_params().unwrap(), params);
+    drop(volume);
+
+    let reopened = Volume::open_container_read_only(&vault_path.path, &third_password).unwrap();
+    assert_eq!(reopened.kdf_params().unwrap(), params);
+    assert!(!reopened.info().unwrap().redundancy_degraded);
 }
 
 #[test]
@@ -146,6 +175,7 @@ fn invalid_password_derivation_settings_leave_the_password_and_readers_unchanged
         );
 
         assert!(matches!(result, Err(VaultError::KdfError(_))));
+        assert_eq!(volume.kdf_params().unwrap(), KdfParams::for_tests());
         assert_eq!(read_file_bytes(&volume.file), original);
         let mut bytes = [0; 6];
         assert_eq!(reader.read_at(0, &mut bytes).unwrap(), bytes.len());

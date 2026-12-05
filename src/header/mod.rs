@@ -103,9 +103,9 @@ pub(crate) fn open_pair(file: &File, password: &Password) -> Result<OpenedHeader
         ));
     };
 
-    // Password changes can advance the generation but must preserve the vault
-    // settings and master key. Comparing every decrypted and authenticated
-    // copy also catches a cipher conflict between two version 1 copies.
+    // Password updates must preserve the encrypted vault settings and master
+    // key. Comparing every decrypted and authenticated copy also catches a
+    // cipher conflict between two version 1 copies.
     if candidates[1..]
         .iter()
         .any(|candidate| !candidate.payload.equivalent(&reference.payload))
@@ -135,6 +135,15 @@ pub(crate) fn open_pair(file: &File, password: &Password) -> Result<OpenedHeader
         if parsed_slot.version != reference.payload.version() {
             return Err(VaultError::corrupt(
                 "authenticated header copies disagree about the vault format version",
+            ));
+        }
+        // A password update can change the KDF settings. Both copies of
+        // the same update must use the same settings.
+        if parsed_slot.generation == reference.generation
+            && parsed_slot.kdf_params != reference.kdf_params
+        {
+            return Err(VaultError::corrupt(
+                "authenticated header copies disagree about password derivation settings",
             ));
         }
         newest_generation = newest_generation.max(parsed_slot.generation);

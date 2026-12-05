@@ -7,8 +7,26 @@ use crate::{
 };
 
 impl Volume {
-    /// Encrypts the existing master key in each header copy, using a key derived
-    /// from `new_password` and that copy's fresh salt.
+    /// Returns the password derivation settings from the authenticated header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Poisoned`] if the vault must be reopened.
+    pub fn kdf_params(&self) -> Result<KdfParams, VaultError> {
+        self.ensure_readable()?;
+        Ok(self.kdf_params)
+    }
+
+    /// Changes the password using the vault's current password derivation settings.
+    ///
+    /// See [`Self::change_password_with_kdf`] for saving and recovery behavior.
+    pub fn change_password(&mut self, new_password: &Password) -> Result<(), VaultError> {
+        self.change_password_with_kdf(new_password, self.kdf_params)
+    }
+
+    /// Updates the password and password derivation settings. Each header copy
+    /// encrypts the existing master key using the supplied settings and a fresh salt.
+    /// Pass the current password as `new_password` to change the settings alone.
     ///
     /// File encryption keys come from the master key. So changing the password
     /// only needs to rewrite the headers; the master key and encrypted file
@@ -20,15 +38,11 @@ impl Volume {
     ///
     /// # Errors
     ///
-    /// Fails for an invalid password, unavailable protected key memory, or
-    /// errors deriving a key or saving headers. [`VaultError::CommitUncertain`]
-    /// means either password may be needed to reopen and inspect the vault; the
-    /// current volume can no longer be used and must be closed.
-    pub fn change_password(&mut self, new_password: &Password) -> Result<(), VaultError> {
-        self.change_password_with_kdf(new_password, KdfParams::default())
-    }
-
-    pub(crate) fn change_password_with_kdf(
+    /// Requires a usable writable vault. Fails for invalid settings or password
+    /// length, unavailable protected key memory, or errors deriving a key or
+    /// saving headers. [`VaultError::CommitUncertain`] means either password may
+    /// be needed to reopen and inspect the vault. Close the current volume.
+    pub fn change_password_with_kdf(
         &mut self,
         new_password: &Password,
         kdf_params: KdfParams,
@@ -67,6 +81,7 @@ impl Volume {
         }
 
         self.header_generation = generation;
+        self.kdf_params = kdf_params;
         self.redundancy_degraded = false;
         Ok(())
     }

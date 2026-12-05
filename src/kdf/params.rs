@@ -11,17 +11,29 @@ const KDF_ID_ARGON2ID: u8 = 1;
 const KDF_PARAMETER_FORMAT_VERSION: u8 = 1;
 const ARGON2ID_PAYLOAD_LEN: u16 = 12;
 
+/// Password derivation settings stored in a vault's headers.
+///
+/// The default is Argon2id with 64 MiB of memory, three passes, and four lanes.
+/// Lower memory or pass counts make offline password guesses cheaper. Opening a
+/// vault uses its stored settings, so the application can discard this value
+/// after creating the vault or changing its password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KdfParams {
+    /// Argon2id settings. Use [`Self::argon2id`] to construct a value.
+    #[non_exhaustive]
     Argon2id {
+        /// Amount of memory in KiB.
         memory_cost: u32,
+        /// Number of passes over the work memory.
         time_cost: u32,
+        /// Number of lanes in the derivation.
         parallelism: u32,
     },
 }
 
 impl KdfParams {
-    pub fn to_bytes(self) -> [u8; KDF_PARAMS_LEN] {
+    pub(crate) fn to_bytes(self) -> [u8; KDF_PARAMS_LEN] {
         let mut bytes = [0u8; KDF_PARAMS_LEN];
         let Self::Argon2id {
             memory_cost,
@@ -37,7 +49,7 @@ impl KdfParams {
         bytes
     }
 
-    pub fn from_bytes(bytes: [u8; KDF_PARAMS_LEN]) -> Result<Self, VaultError> {
+    pub(crate) fn from_bytes(bytes: [u8; KDF_PARAMS_LEN]) -> Result<Self, VaultError> {
         if bytes[0] != KDF_ID_ARGON2ID {
             return Err(VaultError::corrupt("unsupported password KDF"));
         }
@@ -54,16 +66,13 @@ impl KdfParams {
             return Err(VaultError::corrupt("non-zero reserved KDF bytes"));
         }
 
-        let params = Self::Argon2id {
-            memory_cost: u32::from_be_bytes(bytes[4..8].try_into().expect("fixed slice")),
-            time_cost: u32::from_be_bytes(bytes[8..12].try_into().expect("fixed slice")),
-            parallelism: u32::from_be_bytes(bytes[12..16].try_into().expect("fixed slice")),
-        };
-
         // These public header fields have not been authenticated yet. Check the
         // resource limits now, before they can request Argon2 work or memory.
-        params.validate()?;
-        Ok(params)
+        Self::argon2id(
+            u32::from_be_bytes(bytes[4..8].try_into().expect("fixed slice")),
+            u32::from_be_bytes(bytes[8..12].try_into().expect("fixed slice")),
+            u32::from_be_bytes(bytes[12..16].try_into().expect("fixed slice")),
+        )
     }
 }
 

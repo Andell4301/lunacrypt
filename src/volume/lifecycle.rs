@@ -142,7 +142,8 @@ impl Volume {
         )
     }
 
-    /// Creates a writable vault that appears at the destination only when complete.
+    /// Creates a writable vault with the default [`KdfParams`]. The vault
+    /// appears at the destination only when complete.
     ///
     /// `requested_data_bytes` is the desired plaintext data capacity, rounded
     /// up to whole chunks. Headers, both catalog copies, and encryption overhead
@@ -198,7 +199,17 @@ impl Volume {
         )
     }
 
-    pub(crate) fn create_container_with_kdf_and_options(
+    /// Creates a writable vault with explicit password derivation settings.
+    ///
+    /// Sizing, publication, and recovery follow
+    /// [`Self::create_container_with_options`]. The settings are saved in both
+    /// headers so opening needs only the password.
+    ///
+    /// # Errors
+    ///
+    /// Invalid settings return [`VaultError::KdfError`] before creating any
+    /// files. Other errors follow [`Self::create_container_with_options`].
+    pub fn create_container_with_kdf_and_options(
         path: &Path,
         password: &Password,
         requested_data_bytes: u64,
@@ -254,7 +265,7 @@ impl Volume {
     }
 
     /// Creates a vault directly in an application-supplied file with explicit
-    /// creation options.
+    /// creation options and the default [`KdfParams`].
     ///
     /// The handle requirements and partial-write behavior are the same as for
     /// [`Self::create_container_on_file`].
@@ -266,6 +277,37 @@ impl Volume {
         chunk_size: u32,
         options: CreateOptions,
     ) -> Result<Self, VaultError> {
+        Self::create_container_on_file_with_kdf_and_options(
+            file,
+            display_name,
+            password,
+            requested_data_bytes,
+            chunk_size,
+            options,
+            KdfParams::default(),
+        )
+    }
+
+    /// Creates a vault in an application-supplied file with explicit creation
+    /// options and password derivation settings.
+    ///
+    /// Takes ownership of the handle. See [`Self::create_container_on_file`]
+    /// for handle requirements, partial writes, and cleanup. The settings are
+    /// saved in both headers so opening needs only the password.
+    ///
+    /// # Errors
+    ///
+    /// Invalid settings return [`VaultError::KdfError`] before changing the
+    /// file's size or contents. Other errors follow [`Self::create_container_on_file`].
+    pub fn create_container_on_file_with_kdf_and_options(
+        file: File,
+        display_name: impl Into<String>,
+        password: &Password,
+        requested_data_bytes: u64,
+        chunk_size: u32,
+        options: CreateOptions,
+        kdf_params: KdfParams,
+    ) -> Result<Self, VaultError> {
         let display_name = checked_display_name(display_name.into())?;
         Self::initialize_new_file(
             file,
@@ -274,7 +316,7 @@ impl Volume {
             requested_data_bytes,
             chunk_size,
             options,
-            KdfParams::default(),
+            kdf_params,
         )
     }
 
@@ -392,6 +434,7 @@ impl Volume {
             metadata_cipher,
             header_payload: payload,
             header_generation: 1,
+            kdf_params,
             catalog,
             allocator: ChunkAllocator::new(data_chunk_count),
             metadata_generation: 1,
@@ -569,6 +612,7 @@ impl Volume {
             metadata_cipher,
             header_payload: payload,
             header_generation,
+            kdf_params: header_kdf_params,
             catalog: Catalog::new(),
             allocator: ChunkAllocator::new(fields.data_chunk_count),
             metadata_generation: 0,
@@ -607,11 +651,9 @@ mod tests {
             let backing = TestPath::file("invalid-kdf-external-create");
             let file = backing.create_file();
             let observer = file.try_clone().unwrap();
-            let result = Volume::initialize_new_file(
+            let result = Volume::create_container_on_file_with_kdf_and_options(
                 file,
-                VaultLocation::ExternalDocument {
-                    display_name: "vault.luna".to_string(),
-                },
+                "vault.luna",
                 &password(b"test password"),
                 4096,
                 4096,
