@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
+    io,
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
@@ -51,8 +52,109 @@ impl Drop for FileLockEntry {
 struct ActiveLock {
     mode: AccessMode,
     sessions: usize,
+    kind: LockKind,
     #[cfg(unix)]
     file: Arc<File>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LockKind {
+    FileExt,
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "android", all(test, target_os = "linux"))
+    ))]
+    Ofd,
+}
+
+impl LockKind {
+    fn unlock(self, file: &File) {
+        match self {
+            Self::FileExt => {
+                let _ = FileExt::unlock(file);
+            }
+            #[cfg(all(
+                target_pointer_width = "64",
+                any(target_os = "android", all(test, target_os = "linux"))
+            ))]
+            Self::Ofd => {
+                let _ = set_ofd_lock(file, nix::libc::F_UNLCK as _);
+            }
+        }
+    }
+}
+
+pub(super) fn try_lock_os(file: &File, mode: AccessMode) -> io::Result<LockKind> {
+    let lock_result = match mode {
+        AccessMode::ReadOnly => FileExt::try_lock_shared(file),
+        AccessMode::ReadWrite => FileExt::try_lock_exclusive(file),
+    };
+    // Bionic's 32-bit fcntl expects flock64 for OFD locks, but nix passes flock.
+    #[cfg(all(target_os = "android", target_pointer_width = "64"))]
+    {
+        try_flock_or_ofd(file, mode, lock_result, || {
+            use nix::sys::statfs::{FUSE_SUPER_MAGIC, fstatfs};
+
+            Ok(fstatfs(file)?.filesystem_type() == FUSE_SUPER_MAGIC)
+        })
+    }
+
+    #[cfg(not(all(target_os = "android", target_pointer_width = "64")))]
+    lock_result.map(|()| LockKind::FileExt)
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "android", all(test, target_os = "linux"))
+))]
+fn try_flock_or_ofd(
+    file: &File,
+    mode: AccessMode,
+    flock: io::Result<()>,
+    is_fuse: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<LockKind> {
+    use nix::{errno::Errno, libc};
+
+    match flock {
+        Ok(()) => Ok(LockKind::FileExt),
+        // Android shared storage can lack flock support. The lock namespaces
+        // can be independent, so contention must never trigger a fallback.
+        Err(error) if error.raw_os_error() == Some(Errno::ENOSYS as i32) && is_fuse()? => {
+            let lock_type = match mode {
+                AccessMode::ReadOnly => libc::F_RDLCK,
+                AccessMode::ReadWrite => libc::F_WRLCK,
+            };
+            set_ofd_lock(file, lock_type as _)?;
+            Ok(LockKind::Ofd)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "android", all(test, target_os = "linux"))
+))]
+fn set_ofd_lock(file: &File, lock_type: nix::libc::c_short) -> io::Result<()> {
+    use nix::{
+        errno::Errno,
+        fcntl::{FcntlArg, fcntl},
+        libc,
+    };
+
+    let range = libc::flock {
+        l_type: lock_type,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0, // Through EOF, including bytes added after we lock.
+        l_pid: 0,
+    };
+    loop {
+        match fcntl(file, FcntlArg::F_OFD_SETLK(&range)) {
+            Err(Errno::EINTR) => continue,
+            result => return result.map(|_| ()).map_err(io::Error::from),
+        }
+    }
 }
 
 /// Holds a vault's lock across opening, initialization, and use of the volume.
@@ -64,16 +166,13 @@ pub(super) struct VaultLock {
 
 impl VaultLock {
     pub(super) fn acquire(file: &Arc<File>, mode: AccessMode) -> Result<Self, VaultError> {
-        Self::acquire_with(file, mode, || match mode {
-            AccessMode::ReadOnly => FileExt::try_lock_shared(file.as_ref()),
-            AccessMode::ReadWrite => FileExt::try_lock_exclusive(file.as_ref()),
-        })
+        Self::acquire_with(file, mode, || try_lock_os(file, mode))
     }
 
     fn acquire_with(
         file: &Arc<File>,
         mode: AccessMode,
-        try_lock: impl FnOnce() -> std::io::Result<()>,
+        try_lock: impl FnOnce() -> io::Result<LockKind>,
     ) -> Result<Self, VaultError> {
         let (file_type, identity) = file_type_and_identity(file.as_ref())
             .map_err(|error| VaultError::from_io("failed to inspect the vault backing", error))?;
@@ -93,19 +192,19 @@ impl VaultLock {
             return Err(lock_error(fs2::lock_contended_error()));
         }
 
-        // A duplicated Unix descriptor shares its flock with the original.
+        // A duplicated Unix descriptor shares its lock with the original.
         // Keep one shared lock until the last session closes. On Windows, take
         // a lock on each handle and prevent shared locks from overlapping an
         // exclusive lock, which LockFileEx permits on the same file handle.
-        if cfg!(windows) || active.is_none() {
-            try_lock().map_err(lock_error)?;
-        }
         if let Some(lock) = active.as_mut() {
+            #[cfg(windows)]
+            try_lock().map_err(lock_error)?;
             lock.sessions += 1;
         } else {
             *active = Some(ActiveLock {
                 mode,
                 sessions: 1,
+                kind: try_lock().map_err(lock_error)?,
                 #[cfg(unix)]
                 file: Arc::clone(file),
             });
@@ -128,20 +227,20 @@ impl Drop for VaultLock {
             .unwrap_or_else(PoisonError::into_inner);
         // Finish unlocking before a new session can claim the same file. Just
         // closing our handle could leave a duplicate holding the OS lock.
-        #[cfg(windows)]
-        let _ = FileExt::unlock(self.file.as_ref());
         if let Some(lock) = active.as_mut() {
+            #[cfg(windows)]
+            lock.kind.unlock(&self.file);
             lock.sessions -= 1;
             if lock.sessions == 0 {
                 #[cfg(unix)]
-                let _ = FileExt::unlock(lock.file.as_ref());
+                lock.kind.unlock(&lock.file);
                 *active = None;
             }
         }
     }
 }
 
-fn lock_error(error: std::io::Error) -> VaultError {
+fn lock_error(error: io::Error) -> VaultError {
     VaultError::from_io("failed to acquire the vault lock", error)
 }
 
@@ -167,7 +266,7 @@ mod tests {
                 let _lock = VaultLock::acquire_with(&slow_file, AccessMode::ReadWrite, || {
                     started.send(()).unwrap();
                     paused.recv().unwrap();
-                    FileExt::try_lock_exclusive(slow_file.as_ref())
+                    try_lock_os(&slow_file, AccessMode::ReadWrite)
                 })
                 .unwrap();
             });
@@ -182,3 +281,11 @@ mod tests {
         });
     }
 }
+
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "android")
+))]
+#[path = "file_lock/tests.rs"]
+mod ofd_tests;

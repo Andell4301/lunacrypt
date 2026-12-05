@@ -1,30 +1,20 @@
-# LunaCrypt 0.3.0
+# LunaCrypt 0.3.1
 
-This release adds file and folder moves and guarded publication of staged
-files inside a vault.
-
-## Editing vault contents
-
-- Use `lunacrypt move archive.luna drafts saved` or `Volume::move_entry` to
-  rename or move an entry to a free path. Moving a folder moves its contents
-  in the same catalog update.
-- Library callers can use `Volume::file_revision` and `Volume::publish_file`
-  to authenticate a staged file and move it to a free path or replace a file
-  at a specific revision. This prevents stale edits from overwriting newer
-  contents.
+This release fixes a vault creation and open error on 64-bit Android shared
+storage. When a FUSE filesystem returns `ENOSYS` for `flock`, LunaCrypt tries a
+whole-file open file description lock. Read-only opens require a shared lock,
+and creation and writable opens require an exclusive lock. If LunaCrypt cannot
+acquire the required lock, it stops the operation.
 
 ## Compatibility and upgrading
 
 - Building from source requires Rust 1.87 or newer. Downloaded executables run
   without Rust.
-- Existing vaults need no migration. Editing preserves both vault formats.
-  Single-cipher vaults use format 1. Cascade vaults use format 2 and require
-  LunaCrypt 0.2.0 or later.
-- Code that exhaustively matches `VaultError` must handle
-  `VaultError::EntryChanged`, which signals a failed publication guard.
-- Library users should update LunaCrypt and their application's `Cargo.lock`.
-  LunaCrypt's lockfile does not control dependency versions in consuming
-  applications.
+- Existing vaults open without migration. Single-cipher vaults use format 1.
+  Cascade vaults use format 2 and require LunaCrypt 0.2.0 or later.
+- To pick up the Android fix, rebuild the app with LunaCrypt 0.3.1 and update
+  the app's `Cargo.lock`. The Android build must target a 64-bit ABI for the
+  fallback. 32-bit Android builds require a filesystem that supports `flock`.
 
 ## Downloads
 

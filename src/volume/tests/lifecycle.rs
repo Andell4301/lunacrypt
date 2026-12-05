@@ -1,7 +1,10 @@
 use std::{fs::OpenOptions, io::Write};
 
 use super::{TEST_CIPHERS, TestPath, create_test_vault, create_test_vault_with_cipher, password};
-use crate::{AccessMode, CreateOptions, MIN_METADATA_CAPACITY, VaultError, VaultLocation, Volume};
+use crate::{
+    AccessMode, CreateOptions, MIN_METADATA_CAPACITY, VaultError, VaultLocation, Volume,
+    volume::file_lock::try_lock_os,
+};
 
 fn expect_volume_error(result: Result<Volume, VaultError>) -> VaultError {
     match result {
@@ -193,15 +196,15 @@ fn cloned_handles_respect_the_writable_volume_lock() {
             &pw,
         );
         assert!(matches!(reader, Err(VaultError::FileError(_))));
-        assert!(fs2::FileExt::try_lock_shared(&probe).is_err());
+        assert!(try_lock_os(&probe, AccessMode::ReadOnly).is_err());
 
         let writer =
             Volume::open_container_file(volume.file.try_clone().unwrap(), display_name, &pw);
         assert!(matches!(writer, Err(VaultError::FileError(_))));
-        assert!(fs2::FileExt::try_lock_shared(&probe).is_err());
+        assert!(try_lock_os(&probe, AccessMode::ReadOnly).is_err());
 
         drop(volume);
-        fs2::FileExt::try_lock_shared(&probe).unwrap();
+        try_lock_os(&probe, AccessMode::ReadOnly).unwrap();
     }
 }
 
@@ -227,15 +230,15 @@ fn cloned_read_only_handles_hold_the_lock_until_the_last_reader_closes() {
             &password(b"wrong password"),
         );
         assert!(matches!(rejected, Err(VaultError::CryptoError(_))));
-        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        assert!(try_lock_os(&probe, AccessMode::ReadWrite).is_err());
 
         let second =
             Volume::open_container_file_read_only(file.try_clone().unwrap(), display_name, &pw)
                 .unwrap();
         drop(first);
-        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        assert!(try_lock_os(&probe, AccessMode::ReadWrite).is_err());
         drop(second);
-        fs2::FileExt::try_lock_exclusive(&probe).unwrap();
+        try_lock_os(&probe, AccessMode::ReadWrite).unwrap();
     }
 }
 

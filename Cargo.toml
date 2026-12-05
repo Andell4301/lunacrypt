@@ -1,6 +1,6 @@
 [package]
 name = "lunacrypt"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.87"
 description = "Portable authenticated encrypted file vault"
@@ -61,8 +61,14 @@ calcifer-macos-acl = "0.1.0"
 libc = "0.2"
 rustix = { version = "1.1.6", features = ["process"] }
 
+[target.'cfg(all(target_os = "android", target_pointer_width = "64"))'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 winx = "0.36.5"
+
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dev-dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Tests that lower the limit on locked memory run in a separate process,

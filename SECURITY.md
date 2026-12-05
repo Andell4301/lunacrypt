@@ -247,10 +247,18 @@ Start worker processes before opening vaults, or have the child promptly call
 Vault locks coordinate applications that respect them. Their enforcement varies
 by platform, and they do not replace filesystem permissions. The filesystem
 must provide a stable file identifier so LunaCrypt can recognize multiple handles
-to the same vault. Each process that uses a vault must open its own handle.
-Leave locking to the library. While a vault
-is open, any copy of a supplied handle held by the application must not seek,
-truncate, write, lock, unlock, or change its flags.
+to the same vault. Each process must open its own handle through a filesystem or
+document provider that honors the other processes' locks. On Android, handles
+opened through FUSE and directly on the underlying filesystem can use separate
+locks for the same file. Leave locking to the library. While a vault is open,
+any copy of a supplied handle held by the application must not seek, truncate,
+write, lock, unlock, or change its flags.
+
+On 64-bit Android, when `flock` returns `ENOSYS` on a FUSE handle, LunaCrypt
+requires a nonblocking, whole-file open file description lock. A busy lock or
+any other locking error stops the operation. `flock` and open file description
+locks can be independent, so cooperating applications on a mount that requires
+the fallback must use the same lock protocol.
 
 Use directories where only trusted users can replace entries or change access
 rules. The library holds parent-directory handles so replacing an ancestor path
