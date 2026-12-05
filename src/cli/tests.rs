@@ -209,6 +209,29 @@ fn create_accepts_short_and_full_encryption_names() {
 }
 
 #[test]
+fn move_takes_two_exact_paths_inside_the_vault() {
+    let cli = Cli::try_parse_from([
+        "lunacrypt",
+        "move",
+        "vault.luna",
+        "docs/Read Me.txt",
+        "archive/README.txt",
+    ])
+    .unwrap();
+    let Command::Move {
+        container,
+        source,
+        destination,
+    } = cli.command
+    else {
+        panic!("expected move command");
+    };
+    assert_eq!(container, PathBuf::from("vault.luna"));
+    assert_eq!(source, "docs/Read Me.txt");
+    assert_eq!(destination, "archive/README.txt");
+}
+
+#[test]
 fn help_succeeds_and_missing_arguments_fail_while_preserving_line_breaks() {
     for (args, code, stderr) in [
         (vec!["lunacrypt"], 2, true),
@@ -216,6 +239,7 @@ fn help_succeeds_and_missing_arguments_fail_while_preserving_line_breaks() {
         (vec!["lunacrypt", "-h"], 0, false),
         (vec!["lunacrypt", "help", "create"], 0, false),
         (vec!["lunacrypt", "create"], 2, true),
+        (vec!["lunacrypt", "move", "vault.luna", "docs"], 2, true),
     ] {
         let mut error = Cli::try_parse_from(args)
             .err()

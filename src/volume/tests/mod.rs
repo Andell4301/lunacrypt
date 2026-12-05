@@ -9,6 +9,7 @@ use crate::test_support::{TEST_CIPHERS, TestPath, password};
 mod compatibility;
 mod creation;
 mod data;
+mod editing;
 mod extraction;
 mod headers;
 mod import;

@@ -241,6 +241,44 @@ impl Catalog {
         Some(entry)
     }
 
+    /// Builds a catalog for an already checked move. Keep each moved entry's
+    /// identity and chunk positions so its authenticated records stay valid.
+    pub(super) fn relocated(
+        &self,
+        source: &FileEntry,
+        destination: &str,
+        replaced: Option<&FileEntry>,
+    ) -> Result<Self, VaultError> {
+        let mut candidate = self.clone();
+        if let Some(entry) = replaced {
+            candidate.remove(&entry.path);
+        }
+
+        // Remove the whole subtree before reinserting so a change in spelling
+        // alone cannot conflict with the subtree's own portable path keys.
+        let mut moved = Vec::new();
+        for entry in std::iter::once(source).chain(self.descendants(&source.path)) {
+            moved.push(
+                candidate
+                    .remove(&entry.path)
+                    .ok_or_else(|| VaultError::corrupt("entry missing from move candidate"))?,
+            );
+        }
+
+        // Descendants are sorted by path, with each parent before its children.
+        // Validate each new path and enforce the catalog budget as we insert it.
+        for mut entry in moved {
+            let suffix = &entry.path[source.path.len()..];
+            let mut path = String::with_capacity(destination.len() + suffix.len());
+            path.push_str(destination);
+            path.push_str(suffix);
+            entry.path.zeroize();
+            entry.path = path;
+            candidate.insert(entry)?;
+        }
+        Ok(candidate)
+    }
+
     pub(super) fn missing_ancestors<'a>(&self, path: &'a str) -> Result<Vec<&'a str>, VaultError> {
         let mut missing = Vec::new();
         let mut current = path;

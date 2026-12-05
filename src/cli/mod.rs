@@ -128,6 +128,14 @@ enum Command {
     },
     /// Create a folder inside the vault.
     Mkdir { container: PathBuf, path: String },
+    /// Move or rename a file or folder inside the vault without replacing another entry.
+    Move {
+        container: PathBuf,
+        #[arg(help = "Current path inside the vault")]
+        source: String,
+        #[arg(help = "New path inside the vault. Its parent directory must exist.")]
+        destination: String,
+    },
     /// Extract a file or folder without overwriting existing files.
     Extract {
         container: PathBuf,
@@ -315,6 +323,20 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite)?;
             volume.mkdir(&path)?;
             writeln!(output, "Created '{}'", terminal_safe(&path))?;
+        }
+        Command::Move {
+            container,
+            source,
+            destination,
+        } => {
+            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite)?;
+            volume.move_entry(&source, &destination)?;
+            writeln!(
+                output,
+                "Moved '{}' to '{}'",
+                terminal_safe(&source),
+                terminal_safe(&destination)
+            )?;
         }
         Command::Extract {
             container,

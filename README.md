@@ -63,14 +63,18 @@ header or catalog copy needs repair. `verify` reads every current file and check
 for damaged or altered contents. It can detect damage, but it can't repair file
 contents.
 
-There are also commands to create an empty folder, remove an entry, and change
-the password:
+You can create a folder, move or rename an entry, remove it, and change
+the password.
 
 ```sh
 lunacrypt mkdir documents.luna drafts
-lunacrypt remove documents.luna drafts
+lunacrypt move documents.luna drafts archive
+lunacrypt remove documents.luna archive
 lunacrypt change-password documents.luna
 ```
+
+Moving a folder moves all its contents. The destination parent must already
+exist, and the destination name must be free.
 
 Removing a folder with contents requires `--recursive`. Changing the password
 keeps the vault's master key, so it doesn't need to encrypt all the files again.
@@ -160,6 +164,8 @@ This creates a vault with at least 64 MiB for file contents and 64 KiB chunks.
 | --- | --- |
 | Import a local file or folder | `Volume::import_path` |
 | Add or extract a file through a stream | `add_file_from_reader` / `extract_file_to_writer` |
+| Rename or move a file or folder | `Volume::move_entry` |
+| Publish a staged vault file, optionally replacing a specific revision | `Volume::file_revision` / `Volume::publish_file` |
 | Get decrypted bytes | `extract_file` / `read_range` |
 | Read different parts of a file for a preview | `open_file_reader` |
 | Use a file handle from a platform file picker | `create_container_on_file` / `open_container_file` |
@@ -169,6 +175,12 @@ away from the UI thread so the interface doesn't freeze. Preview readers can be
 cloned across threads, but their `Volume` must stay open. Catalog changes,
 password changes, storage failures that poison the volume, and closing the
 volume revoke those readers.
+
+To save an edit, obtain the original file's revision when reading it, then
+write the new contents with `add_file_from_reader` under a separate unused path.
+Call `publish_file` with the staged revision and the original revision. A stale
+revision returns `VaultError::EntryChanged`. After `CommitUncertain`, reopen and
+inspect the staged and destination paths before retrying or removing either entry.
 
 `Password`, `Plaintext`, and `FileInfo` wipe the memory they own when dropped.
 Bytes or names copied into ordinary buffers need their own cleanup, as do GUI

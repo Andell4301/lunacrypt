@@ -8,6 +8,7 @@
 mod allocator;
 mod chunk_io;
 mod content;
+mod editing;
 mod extraction;
 mod file_identity;
 mod file_lock;
@@ -34,6 +35,7 @@ mod tests;
 use std::{fs::File, sync::Arc};
 
 use allocator::ChunkAllocator;
+pub use editing::FileRevision;
 use file_table::Catalog;
 pub use file_table::{
     normalize_path as normalize_vault_path, validate_path as validate_vault_path,

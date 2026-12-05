@@ -37,8 +37,8 @@ pub type Password = secrecy::SecretBox<Vec<u8>>;
 pub type Plaintext = zeroize::Zeroizing<Vec<u8>>;
 
 pub use volume::{
-    AccessMode, CreateOptions, DEFAULT_METADATA_CAPACITY_FLOOR, FileInfo, ImportReport,
-    MAX_METADATA_CAPACITY, MAX_RANDOM_ACCESS_READ, MIN_METADATA_CAPACITY, VaultFileCursor,
-    VaultFileReader, VaultInfo, VaultLocation, VerificationReport, Volume, normalize_vault_path,
-    recommended_metadata_capacity, validate_vault_path,
+    AccessMode, CreateOptions, DEFAULT_METADATA_CAPACITY_FLOOR, FileInfo, FileRevision,
+    ImportReport, MAX_METADATA_CAPACITY, MAX_RANDOM_ACCESS_READ, MIN_METADATA_CAPACITY,
+    VaultFileCursor, VaultFileReader, VaultInfo, VaultLocation, VerificationReport, Volume,
+    normalize_vault_path, recommended_metadata_capacity, validate_vault_path,
 };

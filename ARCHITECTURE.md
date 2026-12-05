@@ -242,6 +242,12 @@ both copies saved before reusing removed files' chunks: the older copy might
 refer to them if recovery has to use it. Once both copies succeed, adopting the
 prepared state in memory doesn't require another allocation or validation step.
 
+A move saves only the catalog. Each affected entry keeps its ID and chunk
+locations, so its existing ciphertext still authenticates at the new path.
+Publishing a staged file checks both paths against the caller's expectations
+and reads and authenticates the entire staged file before committing the
+catalog. An editor can use its original file revision to detect a stale save.
+
 A failure partway through writing can leave us unsure what reached storage.
 The volume then stops further operations by marking the handle **poisoned**.
 `CommitUncertain` means the change may already have taken effect. Close the

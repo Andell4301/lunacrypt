@@ -1,48 +1,27 @@
-# LunaCrypt 0.2.0
+# LunaCrypt 0.3.0
 
-This release adds an optional cipher cascade for new vaults and includes
-security fixes for existing vaults.
+This release adds file and folder moves and guarded publication of staged
+files inside a vault.
 
-## Cipher cascade
+## Editing vault contents
 
-- Use `lunacrypt create archive.luna --size 2GiB --cipher cascade`, or set
-  `CreateOptions::cipher` to `CipherId::Cascade` in the library.
-- Both headers, both catalog copies, and file contents use AES-256-GCM-SIV
-  followed by XChaCha20-Poly1305. This uses more CPU time and adds 16 bytes
-  per stored chunk compared with either single-cipher option.
-- The cascade creates a format 2 vault. The public version identifies the suite.
-  Note that the key schedule and file-format integration have not had independent review.
-
-## Security fixes
-
-- On macOS, LunaCrypt checks output permissions before writing a vault or
-  extracting plaintext to a path. Use a destination that enforces
-  file ownership and gives new files owner-only access.
-- On Windows, files created, published, or cleaned up on a network share use
-  the share named by the open directory handle. Directory imports also list
-  entries on that share.
-- Tree extraction checks for destination directory aliases, including Windows
-  short names, before publishing any files.
-- Header recovery stops if the supplied password decrypts a malformed older
-  header and the vault's master key authenticates that copy. A stale header
-  from an interrupted password change can still be repaired with the new password.
-- Locking or unlocking a vault on a slow filesystem allows other vaults in
-  the same process to open and close independently. Opening a vault requires
-  the filesystem to supply a file identifier for coordinating those locks.
+- Use `lunacrypt move archive.luna drafts saved` or `Volume::move_entry` to
+  rename or move an entry to a free path. Moving a folder moves its contents
+  in the same catalog update.
+- Library callers can use `Volume::file_revision` and `Volume::publish_file`
+  to authenticate a staged file and move it to a free path or replace a file
+  at a specific revision. This prevents stale edits from overwriting newer
+  contents.
 
 ## Compatibility and upgrading
 
 - Building from source requires Rust 1.87 or newer. Downloaded executables run
   without Rust.
-- Existing vaults and new single-cipher vaults use format 1. The default is
-  XChaCha20-Poly1305. A cascade vault requires LunaCrypt 0.2.0 or later.
-  To migrate, create a new vault, transfer the contents, and verify it.
-- Code that exhaustively matches `CipherId` must handle the new `Cascade`
-  variant. Opening a vault still detects the suite automatically.
-- A cryptographic failure while preparing the first catalog commit record
-  returns the underlying error. The volume must still be reopened. A failed
-  write of that record or a failure updating the second copy can return
-  `CommitUncertain`.
+- Existing vaults need no migration. Editing preserves both vault formats.
+  Single-cipher vaults use format 1. Cascade vaults use format 2 and require
+  LunaCrypt 0.2.0 or later.
+- Code that exhaustively matches `VaultError` must handle
+  `VaultError::EntryChanged`, which signals a failed publication guard.
 - Library users should update LunaCrypt and their application's `Cargo.lock`.
   LunaCrypt's lockfile does not control dependency versions in consuming
   applications.

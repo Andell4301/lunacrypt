@@ -125,6 +125,29 @@ fn catalog_rejects_names_that_compare_the_same_despite_different_unicode_spellin
 }
 
 #[test]
+fn moving_a_directory_rejects_remapped_descendants_that_exceed_the_path_limit() {
+    let mut catalog = Catalog::new();
+    let segment = "x".repeat(255);
+    let descendant = format!("old/{}/tail", vec![segment; 15].join("/"));
+    for parent in catalog.missing_ancestors(&descendant).unwrap() {
+        catalog
+            .insert(FileEntry::new_directory(parent.to_string()).unwrap())
+            .unwrap();
+    }
+    catalog
+        .insert(FileEntry::new_file(descendant.clone(), 1, 0, 1).unwrap())
+        .unwrap();
+
+    let destination = "y".repeat(255);
+    assert!(
+        matches!(catalog.relocated(catalog.find("old").unwrap(), &destination, None),
+            Err(VaultError::FileError(message)) if message.contains("path exceeds"))
+    );
+    assert!(catalog.find(&descendant).is_some());
+    assert!(catalog.find(&destination).is_none());
+}
+
+#[test]
 fn sharing_path_prefixes_makes_the_saved_catalog_smaller() {
     let mut catalog = Catalog::new();
     catalog

@@ -32,6 +32,11 @@ pub enum VaultError {
     #[error("vault was opened read-only")]
     ReadOnly,
 
+    /// A staged file or its destination no longer meets the publication guard.
+    /// Refresh the affected entries before deciding whether to retry.
+    #[error("the staged file or destination changed")]
+    EntryChanged,
+
     /// A preview reader was stopped because its volume changed, closed, or became
     /// unusable after a failure. Open a new reader on a usable volume to continue.
     #[error("vault file reader was revoked: {0}")]
