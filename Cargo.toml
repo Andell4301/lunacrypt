@@ -54,7 +54,7 @@ thiserror = "2.0.21"
 zeroize = "1.9.2"
 # New Unicode tables can change which filenames are valid or collide in existing vaults, so keep these pinned.
 unicode-normalization = "=0.1.24"
-focaccia = "=2.0.0"
+focaccia = "=2.6.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 calcifer-macos-acl = "0.1.0"
