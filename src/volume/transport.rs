@@ -17,7 +17,7 @@ use crate::{
     errors::VaultError,
     header::{DATA_AREA_OFFSET, open_pair},
     io::read_exact_at,
-    kdf::validate_password_length,
+    kdf::{KdfLimits, validate_password_length},
 };
 
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
@@ -26,6 +26,7 @@ fn copy_vault_with_header_check<R: Read>(
     source: &mut R,
     destination: &mut File,
     password: &Password,
+    kdf_limits: KdfLimits,
 ) -> Result<(), VaultError> {
     // A source could send a huge amount of data with a wrong password or an
     // invalid header. Check the fixed-size header first, so rejected input
@@ -37,7 +38,7 @@ fn copy_vault_with_header_check<R: Read>(
     destination.write_all(&header).map_err(|error| {
         VaultError::from_io("failed to stage the encrypted vault header", error)
     })?;
-    let opened = open_pair(destination, password)?;
+    let opened = open_pair(destination, password, kdf_limits)?;
     let fields = opened.payload.fields();
     let expected = validate_geometry(
         fields.chunk_size,
@@ -170,15 +171,37 @@ impl Volume {
     /// saving, or making the destination visible. [`VaultError::CommitUncertain`]
     /// can mean the verified vault is visible at the destination, but saving
     /// its directory entry to storage could not be confirmed.
+    /// Uses the default [`KdfLimits`] for password derivation.
     pub fn import_container_from_reader<R: Read>(
         source: &mut R,
         destination: &Path,
         password: &Password,
     ) -> Result<Self, VaultError> {
+        Self::import_container_from_reader_with_kdf_limits(
+            source,
+            destination,
+            password,
+            KdfLimits::default(),
+        )
+    }
+
+    /// Imports an encrypted vault stream using the given password-derivation
+    /// limits for both the initial header check and the verified open.
+    ///
+    /// Reads from the source's current position and borrows it for the import.
+    /// Publication, verification, and error handling otherwise follow
+    /// [`Self::import_container_from_reader`]. Returns [`VaultError::KdfError`]
+    /// if the vault requires settings above the supplied limits or platform ceiling.
+    pub fn import_container_from_reader_with_kdf_limits<R: Read>(
+        source: &mut R,
+        destination: &Path,
+        password: &Password,
+        kdf_limits: KdfLimits,
+    ) -> Result<Self, VaultError> {
         validate_password_length(password)?;
         let (pending, mut temp_file) = PendingFile::create(destination)?;
 
-        copy_vault_with_header_check(source, &mut temp_file, password)?;
+        copy_vault_with_header_check(source, &mut temp_file, password, kdf_limits)?;
         temp_file.sync_all().map_err(|error| {
             VaultError::from_io("failed to synchronize the imported vault", error)
         })?;
@@ -194,6 +217,7 @@ impl Volume {
             VaultLocation::Path(destination.to_path_buf()),
             password,
             AccessMode::ReadWrite,
+            kdf_limits,
         )?;
         volume.verify()?;
         pending.publish()?;

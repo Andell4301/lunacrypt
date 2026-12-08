@@ -3,7 +3,7 @@ use super::{
     read_file_bytes,
 };
 use crate::{
-    CipherId, KdfParams, VaultError, Volume,
+    CipherId, KdfLimits, KdfParams, VaultError, Volume,
     header::{HEADER_SLOT_COUNT, HEADER_SLOT_SIZE, build_slot, open_pair, write_slot},
     io::read_exact_at,
 };
@@ -83,7 +83,7 @@ fn password_changes_keep_file_contents_even_if_only_one_header_copy_is_updated()
             recovered.extract_file("secret.txt").unwrap().as_slice(),
             b"secret"
         );
-        let headers = open_pair(&recovered.file, &third_password).unwrap();
+        let headers = open_pair(&recovered.file, &third_password, KdfLimits::default()).unwrap();
         assert_eq!(headers.healthy_slots, [true; HEADER_SLOT_COUNT]);
         assert_eq!(headers.kdf_params, interrupted_params);
         drop(recovered);

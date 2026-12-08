@@ -8,9 +8,11 @@ use crate::{Password, errors::VaultError, secret_key::SecretKey};
 
 mod argon2;
 pub mod hkdf;
+mod limits;
 mod params;
 
 use argon2::{Argon2Kdf, validate_argon2_costs};
+pub use limits::KdfLimits;
 pub(crate) use params::KDF_PARAMS_LEN;
 pub use params::KdfParams;
 
@@ -22,9 +24,10 @@ impl KdfParams {
     ///
     /// # Errors
     ///
-    /// Returns [`VaultError::KdfError`] if the memory cost is outside
-    /// 8,192–131,072 KiB, the pass count is outside 1–6, or the lane count is
-    /// outside 1–8. All bounds are inclusive.
+    /// Returns [`VaultError::KdfError`] unless memory is between 8,192 KiB and
+    /// [`KdfLimits::MAX_MEMORY_COST_KIB`], the pass count is between 1 and
+    /// [`KdfLimits::MAX_TIME_COST`], and the lane count is between 1 and 32.
+    /// All bounds are inclusive.
     pub fn argon2id(
         memory_cost_kib: u32,
         time_cost: u32,
@@ -108,20 +111,31 @@ mod tests {
     #[test]
     fn argon2id_settings_enforce_the_supported_bounds() {
         assert!(KdfParams::argon2id(8192, 1, 1).is_ok());
-        assert!(KdfParams::argon2id(131_072, 6, 8).is_ok());
+        assert!(
+            KdfParams::argon2id(KdfLimits::MAX_MEMORY_COST_KIB, KdfLimits::MAX_TIME_COST, 32)
+                .is_ok()
+        );
         for (memory, passes, lanes) in [
             (8191, 3, 4),
-            (131_073, 3, 4),
+            (KdfLimits::MAX_MEMORY_COST_KIB + 1, 3, 4),
             (65_536, 0, 4),
-            (65_536, 7, 4),
+            (65_536, KdfLimits::MAX_TIME_COST + 1, 4),
             (65_536, 3, 0),
-            (65_536, 3, 9),
+            (65_536, 3, 33),
         ] {
             assert!(matches!(
                 KdfParams::argon2id(memory, passes, lanes),
                 Err(VaultError::KdfError(_))
             ));
         }
+    }
+
+    #[test]
+    fn argon2id_defaults_use_64_mib_three_passes_and_four_lanes() {
+        assert_eq!(
+            KdfParams::default(),
+            KdfParams::argon2id(64 * 1024, 3, 4).unwrap(),
+        );
     }
 
     /// Check our wrapper against known output from the Argon2 library's tests.

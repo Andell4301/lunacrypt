@@ -15,7 +15,7 @@ mod test_support;
 
 pub use cipher::CipherId;
 pub use errors::VaultError;
-pub use kdf::KdfParams;
+pub use kdf::{KdfLimits, KdfParams};
 
 /// Password bytes wrapped in a `secrecy::SecretBox<Vec<u8>>`.
 /// You have to explicitly request access to the bytes, which helps avoid accidentally

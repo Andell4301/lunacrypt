@@ -78,7 +78,10 @@ fn authenticated_header_copies_must_agree_on_the_cipher_across_generations() {
     for generation in [1, 2] {
         let second = build_slot(1, generation, &pw, kdf, &other_payload).unwrap();
         write_slot(&file, 1, &second).unwrap();
-        assert!(matches!(open_pair(&file, &pw), Err(VaultError::Corrupt(_))));
+        assert!(matches!(
+            open_pair(&file, &pw, KdfLimits::default()),
+            Err(VaultError::Corrupt(_))
+        ));
     }
     drop(file);
 }
@@ -101,7 +104,7 @@ fn authenticated_header_copies_must_agree_on_the_format_across_password_changes(
     write_slot(&file, 1, &second).unwrap();
     for pw in [&old, &new] {
         assert!(
-            matches!(open_pair(&file, pw), Err(VaultError::Corrupt(message)) if message.contains("format version"))
+            matches!(open_pair(&file, pw, KdfLimits::default()), Err(VaultError::Corrupt(message)) if message.contains("format version"))
         );
     }
     drop(file);
@@ -124,12 +127,12 @@ fn authenticated_header_copies_at_the_same_generation_must_agree_on_kdf_settings
         let conflicting = build_slot(1, 1, &pw, updated_kdf, &payload).unwrap();
         write_slot(&file, 1, &conflicting).unwrap();
         assert!(
-            matches!(open_pair(&file, &pw), Err(VaultError::Corrupt(message)) if message.contains("password derivation settings"))
+            matches!(open_pair(&file, &pw, KdfLimits::default()), Err(VaultError::Corrupt(message)) if message.contains("password derivation settings"))
         );
 
         let newer = build_slot(1, 2, &pw, updated_kdf, &payload).unwrap();
         write_slot(&file, 1, &newer).unwrap();
-        let opened = open_pair(&file, &pw).unwrap();
+        let opened = open_pair(&file, &pw, KdfLimits::default()).unwrap();
         assert_eq!(opened.generation, 2);
         assert_eq!(opened.kdf_params, updated_kdf);
         assert_eq!(opened.healthy_slots, [false, true]);
@@ -142,7 +145,7 @@ fn authenticated_header_copies_at_the_same_generation_must_agree_on_kdf_settings
             opened.healthy_slots,
         )
         .unwrap();
-        let repaired = open_pair(&file, &pw).unwrap();
+        let repaired = open_pair(&file, &pw, KdfLimits::default()).unwrap();
         assert_eq!(repaired.kdf_params, updated_kdf);
         assert_eq!(repaired.healthy_slots, [true, true]);
     }
@@ -191,6 +194,43 @@ fn header_parsing_rejects_invalid_password_derivation_settings() {
             assert!(parse_slot(raw, 0).unwrap().is_none());
         }
     }
+
+    let mut raw = original;
+    let params = KdfParams::Argon2id {
+        memory_cost: 4 * 1024 * 1024,
+        time_cost: 128,
+        parallelism: 32,
+    };
+    raw[KDF_OFFSET..NONCE_OFFSET].copy_from_slice(&params.to_bytes());
+    assert_eq!(parse_slot(raw, 0).unwrap().unwrap().kdf_params, params);
+}
+
+#[test]
+fn an_authenticated_header_above_the_open_limits_blocks_recovery() {
+    let pw = password(b"example password");
+    let original = KdfParams::for_tests();
+    let increased = KdfParams::argon2id(8 * 1024, 2, 1).unwrap();
+    let limits = KdfLimits::new(8 * 1024, 1).unwrap();
+
+    for cipher in TEST_CIPHERS {
+        let (_path, file) = temp_file();
+        let payload = HeaderPayload::create(cipher, 4096, 100, 256).unwrap();
+        let first = build_slot(0, 1, &pw, original, &payload).unwrap();
+        let newer = build_slot(1, 2, &pw, increased, &payload).unwrap();
+        write_slot(&file, 0, &first).unwrap();
+        write_slot(&file, 1, &newer).unwrap();
+        assert!(matches!(
+            open_pair(&file, &pw, limits),
+            Err(VaultError::KdfError(_))
+        ));
+
+        let mut damaged = newer;
+        damaged[OUTER_MAC_OFFSET] ^= 1;
+        write_slot(&file, 1, &damaged).unwrap();
+        let opened = open_pair(&file, &pw, limits).unwrap();
+        assert_eq!(opened.generation, 1);
+        assert_eq!(opened.healthy_slots, [true, false]);
+    }
 }
 
 #[test]
@@ -205,7 +245,7 @@ fn one_damaged_header_copy_can_be_repaired() {
         write_slot(&file, 1, &pair[1]).unwrap();
         file.sync_all().unwrap();
 
-        let opened = open_pair(&file, &pw).unwrap();
+        let opened = open_pair(&file, &pw, KdfLimits::default()).unwrap();
         assert_eq!(opened.generation, 1);
         assert_eq!(opened.payload.fields(), payload.fields());
 
@@ -217,7 +257,7 @@ fn one_damaged_header_copy_can_be_repaired() {
         file.seek(SeekFrom::Start(corrupt_offset)).unwrap();
         file.write_all(&byte).unwrap();
         file.sync_all().unwrap();
-        let opened = open_pair(&file, &pw).unwrap();
+        let opened = open_pair(&file, &pw, KdfLimits::default()).unwrap();
         assert!(opened.degraded);
         repair_pair(
             &file,
@@ -228,7 +268,11 @@ fn one_damaged_header_copy_can_be_repaired() {
             opened.healthy_slots,
         )
         .unwrap();
-        assert!(!open_pair(&file, &pw).unwrap().degraded);
+        assert!(
+            !open_pair(&file, &pw, KdfLimits::default())
+                .unwrap()
+                .degraded
+        );
 
         drop(file);
     }
@@ -249,7 +293,7 @@ fn a_header_copy_with_a_valid_mac_but_invalid_fields_is_rejected() {
         malformed[OUTER_MAC_OFFSET..OUTER_MAC_END].copy_from_slice(&mac);
         write_slot(&file, 1, &malformed).unwrap();
         assert!(
-            matches!(open_pair(&file, &pw), Err(VaultError::Corrupt(message)) if message.contains("authenticated header slot"))
+            matches!(open_pair(&file, &pw, KdfLimits::default()), Err(VaultError::Corrupt(message)) if message.contains("authenticated header slot"))
         );
     }
 
@@ -271,8 +315,8 @@ fn updating_one_header_copy_to_a_new_password_blocks_the_old_password() {
         write_slot(&file, 0, &new_slot).unwrap();
         file.sync_all().unwrap();
 
-        assert!(open_pair(&file, &old).is_err());
-        let opened = open_pair(&file, &new).unwrap();
+        assert!(open_pair(&file, &old, KdfLimits::default()).is_err());
+        let opened = open_pair(&file, &new, KdfLimits::default()).unwrap();
         assert_eq!(opened.generation, 2);
         repair_pair(
             &file,
@@ -283,7 +327,7 @@ fn updating_one_header_copy_to_a_new_password_blocks_the_old_password() {
             opened.healthy_slots,
         )
         .unwrap();
-        assert!(open_pair(&file, &old).is_err());
+        assert!(open_pair(&file, &old, KdfLimits::default()).is_err());
 
         drop(file);
     }

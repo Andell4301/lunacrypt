@@ -79,10 +79,12 @@ must agree on those settings. The master key stays the same, so we don't have
 to encrypt all the files again. An old vault backup still works with its old
 password.
 
-The public password-derivation settings are checked before allocating Argon2's
-work memory. Otherwise, someone could edit a header to ask for unreasonable
-amounts of memory or work. Creation also checks these settings before sizing or
-filling the destination file.
+Opening checks the public password-derivation settings against the platform and
+caller's limits before allocating Argon2's workspace. When a copy exceeds the
+limits, the library can still authenticate its outer MAC using another copy's
+master key. If the MAC verifies, the open returns a limit error so recovery
+cannot overwrite a genuine copy whose contents weren't examined. Creation
+checks the platform limits before sizing or filling the destination file.
 
 ### How do we know which cipher opens the header?
 

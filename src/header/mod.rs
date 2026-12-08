@@ -11,7 +11,7 @@ use crate::{
     Password,
     cipher::CipherId,
     errors::VaultError,
-    kdf::{KdfParams, validate_password_length},
+    kdf::{KdfLimits, KdfParams, validate_password_length},
 };
 
 pub(crate) const HEADER_SLOT_SIZE: usize = 4096;
@@ -80,7 +80,11 @@ pub(crate) fn build_pair(
 
 /// Chooses a usable header copy after checking both for newer or conflicting state.
 /// This only reads the vault; repairing a damaged copy is a separate step.
-pub(crate) fn open_pair(file: &File, password: &Password) -> Result<OpenedHeader, VaultError> {
+pub(crate) fn open_pair(
+    file: &File,
+    password: &Password,
+    kdf_limits: KdfLimits,
+) -> Result<OpenedHeader, VaultError> {
     validate_password_length(password)?;
 
     // Read and parse both header slot copies.
@@ -90,7 +94,12 @@ pub(crate) fn open_pair(file: &File, password: &Password) -> Result<OpenedHeader
 
     let mut candidates = Vec::new();
     let mut invalid_payloads = [None, None];
+    let mut cost_errors = [None, None];
     for parsed_slot in parsed.iter().flatten() {
+        if let Err(error) = kdf_limits.validate_params(parsed_slot.kdf_params) {
+            cost_errors[parsed_slot.slot] = Some(error);
+            continue;
+        }
         match probe_slot(parsed_slot, password)? {
             SlotProbe::Authenticated(candidate) => candidates.push(candidate),
             SlotProbe::InvalidPayload(reason) => invalid_payloads[parsed_slot.slot] = Some(reason),
@@ -98,6 +107,9 @@ pub(crate) fn open_pair(file: &File, password: &Password) -> Result<OpenedHeader
         }
     }
     let Some(reference) = candidates.first() else {
+        if let Some(error) = cost_errors.into_iter().flatten().next() {
+            return Err(error);
+        }
         return Err(VaultError::CryptoError(
             "invalid password or no recoverable header copy".to_string(),
         ));
@@ -123,6 +135,11 @@ pub(crate) fn open_pair(file: &File, password: &Password) -> Result<OpenedHeader
     for (slot, raw) in raws.iter().enumerate() {
         if !outer_mac_valid_raw(raw, slot, reference.payload.master_key())? {
             continue;
+        }
+        // Authenticating a skipped copy prevents recovery over genuine headers
+        // that we could not examine within the requested resource limits.
+        if let Some(error) = cost_errors[slot].take() {
+            return Err(error);
         }
         // An older copy may need a different password. If it did decrypt,
         // its authenticated contents must still describe a valid header.

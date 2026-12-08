@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use lunacrypt::{AccessMode, Password, VaultError, Volume};
+use lunacrypt::{AccessMode, KdfLimits, Password, VaultError, Volume};
 use zeroize::Zeroizing;
 
 fn prompt_password() -> Result<Password, VaultError> {
@@ -12,12 +12,13 @@ fn prompt_password() -> Result<Password, VaultError> {
 /// Prompt for the password and open the vault in the requested mode.
 /// The local password is dropped and its bytes are wiped when we return,
 /// even if opening fails.
-pub(super) fn prompt_and_open_volume(path: &Path, mode: AccessMode) -> Result<Volume, VaultError> {
+pub(super) fn prompt_and_open_volume(
+    path: &Path,
+    mode: AccessMode,
+    kdf_limits: KdfLimits,
+) -> Result<Volume, VaultError> {
     let password = prompt_password()?;
-    match mode {
-        AccessMode::ReadOnly => Volume::open_container_read_only(path, &password),
-        AccessMode::ReadWrite => Volume::open_container(path, &password),
-    }
+    Volume::open_container_with_kdf_limits(path, &password, mode, kdf_limits)
 }
 
 pub(super) fn prompt_and_confirm_new_password() -> Result<Password, VaultError> {

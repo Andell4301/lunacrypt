@@ -1,4 +1,7 @@
 # LunaCrypt
+
+<img src="https://raw.githubusercontent.com/Andell4301/lunacrypt/master/assets/Logo-Full.png" alt="LunaCrypt logo" width="420">
+
 [![CI](https://github.com/Andell4301/lunacrypt/actions/workflows/ci.yml/badge.svg)](https://github.com/Andell4301/lunacrypt/actions/workflows/ci.yml)
 
 LunaCrypt stores files and folders inside one encrypted vault file. It's written
@@ -58,10 +61,23 @@ command-line arguments. `add` accepts a file or a folder and its contents.
 `--dest` chooses its path inside the vault; if omitted, the source's name is used.
 Creation and extraction refuse to overwrite existing files.
 
-`list` shows what's inside. `info` shows space usage and whether either saved
-header or catalog copy needs repair. `verify` reads every current file and checks
-for damaged or altered contents. It can detect damage, but it can't repair file
-contents.
+`list` shows what's inside. `info` shows space usage, Argon2id settings, and
+whether either saved header or catalog copy needs repair. `verify` reads every
+current file and checks for damaged or altered contents. It can detect damage,
+but it can't repair file contents.
+
+Vault-opening commands accept Argon2id settings up to the platform ceilings by
+default. To limit the work a vault from an untrusted source can request, lower
+either opening limit for the command.
+
+```sh
+lunacrypt info documents.luna --max-kdf-memory 128MiB --max-kdf-passes 6
+```
+
+These flags set how much work the command will accept from the vault header.
+The ceilings are 4 GiB and 128 passes on 64-bit builds, and 1 GiB and 32 passes
+on 32-bit builds. Both allow up to 32 lanes. CLI creation uses 64 MiB, three
+passes, and four lanes.
 
 You can create a folder, move or rename an entry, remove it, and change
 the password.
@@ -176,7 +192,15 @@ Volume::create_container_with_kdf_and_options(
 Use `create_container_on_file_with_kdf_and_options` with an app-supplied file.
 Opening reads the settings from the vault. Call `Volume::kdf_params` to inspect
 them, or `Volume::change_password_with_kdf` to update them. `change_password`
-uses the vault's current settings.
+uses the vault's current settings. Higher memory and pass counts increase the
+cost of guessing passwords and can make unlocking slower. Choose settings that
+fit the devices that need to open the vault. Vaults saved with settings above
+the old limits require a LunaCrypt release newer than 0.4.0.
+
+For stricter opening limits, pass `KdfLimits` to `open_container_with_kdf_limits`,
+`open_container_file_with_kdf_limits`, or
+`import_container_from_reader_with_kdf_limits`. The limits apply to each header
+before authentication, so choose a budget appropriate for the vault and device.
 
 | What you need | API |
 | --- | --- |

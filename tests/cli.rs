@@ -14,15 +14,39 @@ fn help_uses_normal_output_and_a_missing_command_prints_an_error() {
     assert!(help.status.success());
     assert!(help.stderr.is_empty());
     let help = String::from_utf8(help.stdout).unwrap();
-    assert!(help.contains("\n\nUsage: lunacrypt <COMMAND>\n"));
+    assert!(help.contains("\n\nUsage: lunacrypt [OPTIONS] <COMMAND>\n"));
+    assert!(help.contains("--max-kdf-memory"));
+    assert!(help.contains("--max-kdf-passes"));
     assert!(!help.contains("\\u{a}"));
 
     let missing = command().output().unwrap();
     assert_eq!(missing.status.code(), Some(2));
     assert!(missing.stdout.is_empty());
     let diagnostic = String::from_utf8(missing.stderr).unwrap();
-    assert!(diagnostic.contains("\n\nUsage: lunacrypt <COMMAND>\n"));
+    assert!(diagnostic.contains("\n\nUsage: lunacrypt [OPTIONS] <COMMAND>\n"));
     assert!(!diagnostic.contains("\\u{a}"));
+}
+
+#[test]
+fn overlarge_kdf_limits_fail_before_prompting_for_a_password() {
+    for (flag, value, rejected) in [
+        ("--max-kdf-memory", "8GiB", "8388608 KiB"),
+        ("--max-kdf-passes", "129", "129 passes"),
+    ] {
+        let output = command()
+            .args(["info", "vault.luna", flag, value])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            diagnostic.contains("password derivation failed"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains(rejected), "{diagnostic}");
+        assert!(!diagnostic.contains("failed to read password"));
+    }
 }
 
 #[test]

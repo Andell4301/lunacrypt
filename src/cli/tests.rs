@@ -105,6 +105,54 @@ fn size_options_reject_numbers_too_large_to_store() {
 }
 
 #[test]
+fn kdf_limits_accept_size_units_and_options_on_either_side_of_the_command() {
+    assert_eq!(parse_kdf_memory_limit("4GiB").unwrap(), 4 * 1024 * 1024);
+    assert!(parse_kdf_memory_limit("8193 B").is_err());
+    assert!(parse_kdf_memory_limit("4 TiB").is_err());
+
+    let cli = Cli::try_parse_from([
+        "lunacrypt",
+        "--max-kdf-memory",
+        "256MiB",
+        "info",
+        "vault.luna",
+        "--max-kdf-passes",
+        "12",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.kdf_limits().unwrap(),
+        KdfLimits::new(256 * 1024, 12).unwrap()
+    );
+}
+
+#[test]
+fn omitted_kdf_limits_use_the_platform_maxima() {
+    let cli = Cli::try_parse_from(["lunacrypt", "info", "vault.luna"]).unwrap();
+    assert_eq!(cli.kdf_limits().unwrap(), KdfLimits::default());
+
+    let cli =
+        Cli::try_parse_from(["lunacrypt", "info", "vault.luna", "--max-kdf-passes", "6"]).unwrap();
+    assert_eq!(
+        cli.kdf_limits().unwrap(),
+        KdfLimits::new(KdfLimits::MAX_MEMORY_COST_KIB, 6).unwrap()
+    );
+
+    let cli = Cli::try_parse_from([
+        "lunacrypt",
+        "info",
+        "vault.luna",
+        "--max-kdf-memory",
+        "128MiB",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.kdf_limits().unwrap(),
+        KdfLimits::new(128 * 1024, KdfLimits::MAX_TIME_COST).unwrap()
+    );
+}
+
+#[test]
 fn invalid_size_errors_do_not_repeat_unsafe_input() {
     for input in ["\u{001b}[2J", "1\u{202e}MB"] {
         let error = parse_size(input).unwrap_err();
@@ -265,6 +313,20 @@ fn argument_errors_show_special_characters_as_text() {
         vec!["lunacrypt", malicious],
         vec!["lunacrypt", "create", "vault.luna", &unknown_flag],
         vec!["lunacrypt", "create", "vault.luna", "--size", malicious],
+        vec![
+            "lunacrypt",
+            "info",
+            "vault.luna",
+            "--max-kdf-memory",
+            malicious,
+        ],
+        vec![
+            "lunacrypt",
+            "info",
+            "vault.luna",
+            "--max-kdf-passes",
+            malicious,
+        ],
         vec![
             "lunacrypt",
             "create",

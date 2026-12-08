@@ -13,7 +13,7 @@ use clap::{
     Parser, Subcommand, ValueEnum,
     error::{ContextKind, ContextValue},
 };
-use lunacrypt::{AccessMode, CipherId, CreateOptions, VaultError, Volume};
+use lunacrypt::{AccessMode, CipherId, CreateOptions, KdfLimits, KdfParams, VaultError, Volume};
 
 use self::{
     import::resolve_vault_destination,
@@ -52,6 +52,14 @@ fn parse_chunk_size(input: &str) -> Result<u32, String> {
     u32::try_from(parse_size(input)?).map_err(|_| "chunk size exceeds the u32 limit".to_string())
 }
 
+fn parse_kdf_memory_limit(input: &str) -> Result<u32, String> {
+    let bytes = parse_size(input)?;
+    if !bytes.is_multiple_of(1024) {
+        return Err("KDF memory limit must be a whole number of KiB".to_string());
+    }
+    u32::try_from(bytes / 1024).map_err(|_| "KDF memory limit is too large".to_string())
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -64,8 +72,33 @@ fn format_size(bytes: u64) -> String {
 #[derive(Parser)]
 #[command(name = "lunacrypt", bin_name = "lunacrypt", version, about = "Encrypted file-vault CLI", long_about = LONG_ABOUT)]
 struct Cli {
+    #[arg(
+        long,
+        global = true,
+        value_name = "SIZE",
+        value_parser = parse_kdf_memory_limit,
+        help = "Cap Argon2id memory when opening. Defaults to 1 GiB on 32-bit and 4 GiB on 64-bit."
+    )]
+    max_kdf_memory: Option<u32>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PASSES",
+        help = "Cap Argon2id passes when opening. Defaults to 32 on 32-bit and 128 on 64-bit."
+    )]
+    max_kdf_passes: Option<u32>,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    fn kdf_limits(&self) -> Result<KdfLimits, VaultError> {
+        KdfLimits::new(
+            self.max_kdf_memory
+                .unwrap_or(KdfLimits::MAX_MEMORY_COST_KIB),
+            self.max_kdf_passes.unwrap_or(KdfLimits::MAX_TIME_COST),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -144,7 +177,7 @@ enum Command {
     },
     /// List vault contents.
     List { container: PathBuf },
-    /// Show capacity, free space, update numbers, and the health of saved copies.
+    /// Show capacity, password derivation settings, and the health of saved copies.
     Info { container: PathBuf },
     /// Check every current file for damaged or altered contents.
     Verify { container: PathBuf },
@@ -262,6 +295,7 @@ fn sanitize_parse_error(error: &mut clap::Error) {
 }
 
 fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
+    let kdf_limits = cli.kdf_limits()?;
     match cli.command {
         Command::Create {
             path,
@@ -299,7 +333,7 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             source,
             dest,
         } => {
-            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite)?;
+            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite, kdf_limits)?;
             let vault_path = resolve_vault_destination(dest, &source)?;
             let report = volume.import_path(&source, &vault_path)?;
             if report.directories_imported != 0 {
@@ -320,7 +354,7 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             }
         }
         Command::Mkdir { container, path } => {
-            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite)?;
+            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite, kdf_limits)?;
             volume.mkdir(&path)?;
             writeln!(output, "Created '{}'", terminal_safe(&path))?;
         }
@@ -329,7 +363,7 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             source,
             destination,
         } => {
-            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite)?;
+            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite, kdf_limits)?;
             volume.move_entry(&source, &destination)?;
             writeln!(
                 output,
@@ -343,7 +377,7 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             source,
             destination,
         } => {
-            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly)?;
+            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly, kdf_limits)?;
             if volume.stat(&source)?.is_directory {
                 volume.extract_tree_to_directory(&source, &destination)?;
             } else {
@@ -357,7 +391,7 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             )?;
         }
         Command::List { container } => {
-            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly)?;
+            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly, kdf_limits)?;
             let files = volume.list_files()?;
             if files.is_empty() {
                 writeln!(output, "(empty vault)")?;
@@ -366,7 +400,7 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             }
         }
         Command::Info { container } => {
-            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly)?;
+            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly, kdf_limits)?;
             let info = volume.info()?;
             writeln!(
                 output,
@@ -374,6 +408,17 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
                 terminal_safe_display(&info.location)
             )?;
             writeln!(output, "Cipher: {}", info.cipher)?;
+            if let KdfParams::Argon2id {
+                memory_cost,
+                time_cost,
+                parallelism,
+                ..
+            } = volume.kdf_params()?
+            {
+                writeln!(output, "Argon2id memory: {memory_cost} KiB")?;
+                writeln!(output, "Argon2id passes: {time_cost}")?;
+                writeln!(output, "Argon2id lanes: {parallelism}")?;
+            }
             writeln!(output, "Capacity: {}", format_size(info.data_capacity))?;
             writeln!(output, "Used: {}", format_size(info.data_used))?;
             writeln!(output, "Free: {}", format_size(info.free_space))?;
@@ -402,7 +447,7 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             )?;
         }
         Command::Verify { container } => {
-            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly)?;
+            let volume = prompt_and_open_volume(&container, AccessMode::ReadOnly, kdf_limits)?;
             let report = volume.verify()?;
             writeln!(
                 output,
@@ -417,12 +462,12 @@ fn execute_command(cli: Cli, output: &mut impl Write) -> Result<(), CliError> {
             path,
             recursive,
         } => {
-            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite)?;
+            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite, kdf_limits)?;
             volume.remove(&path, recursive)?;
             writeln!(output, "Removed '{}'", terminal_safe(&path))?;
         }
         Command::ChangePassword { container } => {
-            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite)?;
+            let mut volume = prompt_and_open_volume(&container, AccessMode::ReadWrite, kdf_limits)?;
             let new_password = prompt_and_confirm_new_password()?;
             volume.change_password(&new_password)?;
             drop(new_password);

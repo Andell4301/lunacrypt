@@ -4,6 +4,8 @@
 
 use crate::errors::VaultError;
 
+use super::argon2::validate_argon2_format_costs;
+
 // Argon2id uses the first 16 bytes, including the format fields. Keep the rest
 // reserved so a future KDF can store different settings in this fixed space.
 pub const KDF_PARAMS_LEN: usize = 32;
@@ -15,8 +17,8 @@ const ARGON2ID_PAYLOAD_LEN: u16 = 12;
 ///
 /// The default is Argon2id with 64 MiB of memory, three passes, and four lanes.
 /// Lower memory or pass counts make offline password guesses cheaper. Opening a
-/// vault uses its stored settings, so the application can discard this value
-/// after creating the vault or changing its password.
+/// vault uses its stored settings. It checks the opening limits before running
+/// the derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KdfParams {
@@ -66,13 +68,15 @@ impl KdfParams {
             return Err(VaultError::corrupt("non-zero reserved KDF bytes"));
         }
 
-        // These public header fields have not been authenticated yet. Check the
-        // resource limits now, before they can request Argon2 work or memory.
-        Self::argon2id(
-            u32::from_be_bytes(bytes[4..8].try_into().expect("fixed slice")),
-            u32::from_be_bytes(bytes[8..12].try_into().expect("fixed slice")),
-            u32::from_be_bytes(bytes[12..16].try_into().expect("fixed slice")),
-        )
+        let memory_cost = u32::from_be_bytes(bytes[4..8].try_into().expect("fixed slice"));
+        let time_cost = u32::from_be_bytes(bytes[8..12].try_into().expect("fixed slice"));
+        let parallelism = u32::from_be_bytes(bytes[12..16].try_into().expect("fixed slice"));
+        validate_argon2_format_costs(memory_cost, time_cost, parallelism)?;
+        Ok(Self::Argon2id {
+            memory_cost,
+            time_cost,
+            parallelism,
+        })
     }
 }
 
@@ -105,5 +109,19 @@ mod tests {
         let mut bytes = KdfParams::for_tests().to_bytes();
         bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(KdfParams::from_bytes(bytes).is_err());
+    }
+
+    #[test]
+    fn decoding_accepts_the_same_settings_on_all_targets() {
+        let params = KdfParams::Argon2id {
+            memory_cost: 4 * 1024 * 1024,
+            time_cost: 128,
+            parallelism: 32,
+        };
+        assert_eq!(KdfParams::from_bytes(params.to_bytes()).unwrap(), params);
+        #[cfg(target_pointer_width = "32")]
+        assert!(
+            matches!(params.validate(), Err(VaultError::KdfError(error)) if error.contains("32-bit"))
+        );
     }
 }

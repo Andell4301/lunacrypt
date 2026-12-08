@@ -31,7 +31,7 @@ use crate::{
         write_slot,
     },
     kdf::{
-        KdfParams,
+        KdfLimits, KdfParams,
         hkdf::{KeyDomain, expand_key},
         validate_password_length,
     },
@@ -457,8 +457,14 @@ impl Volume {
     /// cannot authenticate a usable header, the vault is malformed, protected
     /// key memory is unavailable, or required repair fails. Lock acquisition
     /// does not wait for another handle to release its lock.
+    /// Uses the default [`KdfLimits`] for password derivation.
     pub fn open_container(path: &Path, password: &Password) -> Result<Self, VaultError> {
-        Self::open_internal(path, password, AccessMode::ReadWrite)
+        Self::open_container_with_kdf_limits(
+            path,
+            password,
+            AccessMode::ReadWrite,
+            KdfLimits::default(),
+        )
     }
 
     /// Opens a vault for reading, acquiring a shared lock without waiting.
@@ -468,7 +474,12 @@ impl Volume {
     /// needs repair, [`VaultInfo::redundancy_degraded`](super::VaultInfo::redundancy_degraded)
     /// reports it. Methods that change the vault return [`VaultError::ReadOnly`].
     pub fn open_container_read_only(path: &Path, password: &Password) -> Result<Self, VaultError> {
-        Self::open_internal(path, password, AccessMode::ReadOnly)
+        Self::open_container_with_kdf_limits(
+            path,
+            password,
+            AccessMode::ReadOnly,
+            KdfLimits::default(),
+        )
     }
 
     /// Opens a user-selected platform document for writable vault access.
@@ -488,12 +499,12 @@ impl Volume {
         display_name: impl Into<String>,
         password: &Password,
     ) -> Result<Self, VaultError> {
-        let display_name = checked_display_name(display_name.into())?;
-        Self::open_file_internal(
+        Self::open_container_file_with_kdf_limits(
             file,
-            VaultLocation::ExternalDocument { display_name },
+            display_name,
             password,
             AccessMode::ReadWrite,
+            KdfLimits::default(),
         )
     }
 
@@ -511,19 +522,54 @@ impl Volume {
         display_name: impl Into<String>,
         password: &Password,
     ) -> Result<Self, VaultError> {
+        Self::open_container_file_with_kdf_limits(
+            file,
+            display_name,
+            password,
+            AccessMode::ReadOnly,
+            KdfLimits::default(),
+        )
+    }
+
+    /// Opens an application-supplied file with the requested access mode and
+    /// password-derivation limits. Takes ownership of `file`.
+    ///
+    /// File and label requirements follow [`Self::open_container_file`] or
+    /// [`Self::open_container_file_read_only`] for the chosen access mode.
+    /// Errors and recovery follow [`Self::open_container_with_kdf_limits`].
+    pub fn open_container_file_with_kdf_limits(
+        file: File,
+        display_name: impl Into<String>,
+        password: &Password,
+        access_mode: AccessMode,
+        kdf_limits: KdfLimits,
+    ) -> Result<Self, VaultError> {
         let display_name = checked_display_name(display_name.into())?;
         Self::open_file_internal(
             file,
             VaultLocation::ExternalDocument { display_name },
             password,
-            AccessMode::ReadOnly,
+            access_mode,
+            kdf_limits,
         )
     }
 
-    fn open_internal(
+    /// Opens a vault with the requested access mode and password-derivation
+    /// limits. The limits apply to the stored settings before authentication.
+    ///
+    /// Writable opens may repair damaged or older copies. Read-only opens
+    /// report degraded redundancy without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::KdfError`] if opening requires settings above the
+    /// supplied limits or the platform ceiling. Other errors follow
+    /// [`Self::open_container`] for both access modes.
+    pub fn open_container_with_kdf_limits(
         path: &Path,
         password: &Password,
         access_mode: AccessMode,
+        kdf_limits: KdfLimits,
     ) -> Result<Self, VaultError> {
         let mut options = OpenOptions::new();
         options
@@ -544,6 +590,7 @@ impl Volume {
             VaultLocation::Path(path.to_path_buf()),
             password,
             access_mode,
+            kdf_limits,
         )
     }
 
@@ -552,6 +599,7 @@ impl Volume {
         location: VaultLocation,
         password: &Password,
         access_mode: AccessMode,
+        kdf_limits: KdfLimits,
     ) -> Result<Self, VaultError> {
         validate_password_length(password)?;
         validate_file_access(&file, access_mode)?;
@@ -585,7 +633,7 @@ impl Volume {
             degraded: header_degraded,
             kdf_params: header_kdf_params,
             healthy_slots: header_healthy_slots,
-        } = open_pair(&file, password)?;
+        } = open_pair(&file, password, kdf_limits)?;
         let fields = payload.fields();
         let expected_len = validate_geometry(
             fields.chunk_size,

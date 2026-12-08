@@ -5,7 +5,7 @@ use std::{
 
 use super::{TEST_CIPHERS, TestPath, password};
 use crate::{
-    CreateOptions, KdfParams, MIN_METADATA_CAPACITY, VaultError, Volume,
+    AccessMode, CreateOptions, KdfLimits, KdfParams, MIN_METADATA_CAPACITY, VaultError, Volume,
     header::DATA_AREA_OFFSET,
     volume::{chunk_io::record_size, metadata::METADATA_COPY_COUNT},
 };
@@ -35,7 +35,8 @@ fn creating_a_vault_does_not_replace_an_existing_file() {
 #[test]
 fn custom_password_derivation_settings_survive_both_creation_paths() {
     let password = password(b"test password");
-    let params = KdfParams::argon2id(9 * 1024, 1, 2).unwrap();
+    let params = KdfParams::argon2id(9 * 1024, 1, 32).unwrap();
+    let limits = KdfLimits::new(9 * 1024, 1).unwrap();
     for cipher in TEST_CIPHERS {
         let options = CreateOptions {
             cipher,
@@ -69,13 +70,20 @@ fn custom_password_derivation_settings_survive_both_creation_paths() {
             drop(volume);
 
             let reopened = if supplied {
-                Volume::open_container_file_read_only(
+                Volume::open_container_file_with_kdf_limits(
                     File::open(&backing.path).unwrap(),
                     "vault.luna",
                     &password,
+                    AccessMode::ReadOnly,
+                    limits,
                 )
             } else {
-                Volume::open_container_read_only(&backing.path, &password)
+                Volume::open_container_with_kdf_limits(
+                    &backing.path,
+                    &password,
+                    AccessMode::ReadOnly,
+                    limits,
+                )
             }
             .unwrap();
             assert_eq!(reopened.kdf_params().unwrap(), params);

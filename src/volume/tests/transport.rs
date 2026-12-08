@@ -8,7 +8,7 @@ use super::{TestPath, password, read_file_bytes};
 use crate::{
     CipherId, CreateOptions, MIN_METADATA_CAPACITY, VaultError, VaultLocation, Volume,
     header::{DATA_AREA_OFFSET, HeaderPayload, build_pair},
-    kdf::KdfParams,
+    kdf::{KdfLimits, KdfParams},
     volume::chunk_io::{RECORD_NONCE_LEN, record_offset},
 };
 
@@ -43,6 +43,47 @@ fn vault_export_and_import_preserve_file_contents_and_the_chosen_cipher() {
         assert_eq!(imported.extract_file("media.bin").unwrap().as_slice(), data);
         imported.verify().unwrap();
     }
+}
+
+#[test]
+fn vault_import_honors_restricted_kdf_limits() {
+    let vault_path = TestPath::file("transport-custom-kdf-source");
+    let destination = TestPath::file("transport-custom-kdf-import");
+    let password = password(b"test password");
+    let params = KdfParams::argon2id(8 * 1024, 7, 1).unwrap();
+    let mut volume = Volume::create_container_with_kdf_and_options(
+        &vault_path.path,
+        &password,
+        4096,
+        4096,
+        CreateOptions::default(),
+        params,
+    )
+    .unwrap();
+    volume.add_file("note.txt", b"test contents").unwrap();
+    let mut source = Cursor::new(read_file_bytes(&volume.file));
+    drop(volume);
+
+    assert!(matches!(
+        Volume::import_container_from_reader_with_kdf_limits(
+            &mut source,
+            &destination.path,
+            &password,
+            KdfLimits::new(8 * 1024, 6).unwrap(),
+        ),
+        Err(VaultError::KdfError(_))
+    ));
+    assert_eq!(source.position(), DATA_AREA_OFFSET);
+    assert!(!destination.path.exists());
+
+    source.set_position(0);
+    let imported =
+        Volume::import_container_from_reader(&mut source, &destination.path, &password).unwrap();
+    assert_eq!(imported.kdf_params().unwrap(), params);
+    assert_eq!(
+        imported.extract_file("note.txt").unwrap().as_slice(),
+        b"test contents"
+    );
 }
 
 struct FirstWriteBarrier {

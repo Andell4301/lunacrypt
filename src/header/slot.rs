@@ -222,8 +222,8 @@ pub(super) fn outer_mac_valid_raw(
 }
 
 /// Reads and checks the public fields without deriving a password key.
-/// `Ok(Some(...))` means those fields follow the format and their password
-/// derivation costs are within our limits. It doesn't prove authentication.
+/// `Ok(Some(...))` means those fields follow the format. Opening checks the
+/// platform and caller's limits before deriving a key and authenticating them.
 /// `Ok(None)` means the public fields are invalid. Other errors must stop
 /// opening the vault, rather than treating this copy as safe to repair over.
 pub(super) fn parse_slot(
@@ -417,6 +417,7 @@ pub(crate) fn build_slot(
 mod tests {
     use super::*;
     use crate::{
+        KdfLimits,
         header::open_pair,
         test_support::{TEST_CIPHERS, TestPath, password},
     };
@@ -525,12 +526,15 @@ mod tests {
             let newer = build_slot(1, 2, &pw, kdf, &payload).unwrap();
             write_slot(&file, 1, &newer).unwrap();
             write_slot(&file, 0, &raw).unwrap();
-            assert!(matches!(open_pair(&file, &pw), Err(VaultError::Corrupt(_))));
+            assert!(matches!(
+                open_pair(&file, &pw, KdfLimits::default()),
+                Err(VaultError::Corrupt(_))
+            ));
 
             // Without a valid vault MAC the malformed slot can safely be replaced.
             raw[OUTER_MAC_OFFSET] ^= 1;
             write_slot(&file, 0, &raw).unwrap();
-            let opened = open_pair(&file, &pw).unwrap();
+            let opened = open_pair(&file, &pw, KdfLimits::default()).unwrap();
             assert_eq!(opened.healthy_slots, [false, true]);
             assert_eq!(opened.generation, 2);
         }

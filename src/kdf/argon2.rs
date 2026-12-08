@@ -16,34 +16,42 @@ use crate::{
 };
 
 pub const MIN_MEMORY_COST_KIB: u32 = 8 * 1024;
-pub const MAX_MEMORY_COST_KIB: u32 = 128 * 1024;
 pub const DEFAULT_MEMORY_COST_KIB: u32 = 64 * 1024;
 
 pub const MIN_TIME_COST: u32 = 1;
-pub const MAX_TIME_COST: u32 = 6;
 pub const DEFAULT_TIME_COST: u32 = 3;
 
 pub const MIN_PARALLELISM: u32 = 1;
-pub const MAX_PARALLELISM: u32 = 8;
+pub const MAX_PARALLELISM: u32 = 32;
 pub const DEFAULT_PARALLELISM: u32 = 4;
 
-/// Checks the memory, pass count, and lane count against the allowed ranges.
-/// Argon2 also needs at least eight memory blocks per lane.
-///
-/// We read these settings before the header can be authenticated. Without
-/// limits, a modified header could request enormous amounts of work or memory
-/// before we even check the password. Validate before constructing Argon2.
-pub(crate) fn validate_argon2_costs(
+const FORMAT_MAX_MEMORY_COST_KIB: u32 = 4 * 1024 * 1024;
+const FORMAT_MAX_TIME_COST: u32 = 128;
+
+// Keep large workspaces below the addressable size of a 32-bit Vec.
+#[cfg(target_pointer_width = "32")]
+pub const MAX_MEMORY_COST_KIB: u32 = 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
+pub const MAX_MEMORY_COST_KIB: u32 = FORMAT_MAX_MEMORY_COST_KIB;
+
+#[cfg(target_pointer_width = "32")]
+pub const MAX_TIME_COST: u32 = 32;
+#[cfg(target_pointer_width = "64")]
+pub const MAX_TIME_COST: u32 = FORMAT_MAX_TIME_COST;
+
+/// Decode the same header settings on every target. Admission to derivation
+/// checks the current target and, when opening, the caller's resource limits.
+pub(super) fn validate_argon2_format_costs(
     memory_cost: u32,
     time_cost: u32,
     parallelism: u32,
 ) -> Result<(), VaultError> {
-    if !(MIN_MEMORY_COST_KIB..=MAX_MEMORY_COST_KIB).contains(&memory_cost) {
+    if !(MIN_MEMORY_COST_KIB..=FORMAT_MAX_MEMORY_COST_KIB).contains(&memory_cost) {
         return Err(VaultError::KdfError(
             "unsupported Argon2id memory cost".to_string(),
         ));
     }
-    if !(MIN_TIME_COST..=MAX_TIME_COST).contains(&time_cost) {
+    if !(MIN_TIME_COST..=FORMAT_MAX_TIME_COST).contains(&time_cost) {
         return Err(VaultError::KdfError(
             "unsupported Argon2id time cost".to_string(),
         ));
@@ -57,6 +65,22 @@ pub(crate) fn validate_argon2_costs(
         return Err(VaultError::KdfError(
             "Argon2id memory cost is too small for its parallelism".to_string(),
         ));
+    }
+
+    Ok(())
+}
+
+pub(super) fn validate_argon2_costs(
+    memory_cost: u32,
+    time_cost: u32,
+    parallelism: u32,
+) -> Result<(), VaultError> {
+    validate_argon2_format_costs(memory_cost, time_cost, parallelism)?;
+    if memory_cost > MAX_MEMORY_COST_KIB || time_cost > MAX_TIME_COST {
+        return Err(VaultError::KdfError(format!(
+            "Argon2id settings require {memory_cost} KiB and {time_cost} passes, exceeding the limits of {MAX_MEMORY_COST_KIB} KiB and {MAX_TIME_COST} passes on {}-bit targets",
+            usize::BITS,
+        )));
     }
 
     Ok(())
@@ -132,6 +156,7 @@ mod tests {
 
     #[test]
     fn rejects_argon2_costs_outside_the_allowed_ranges() {
+        assert!(Argon2Kdf::new(MAX_MEMORY_COST_KIB, MAX_TIME_COST, MAX_PARALLELISM).is_ok());
         assert!(Argon2Kdf::new(MAX_MEMORY_COST_KIB + 1, 1, 1).is_err());
         assert!(Argon2Kdf::new(MIN_MEMORY_COST_KIB, MAX_TIME_COST + 1, 1).is_err());
         assert!(Argon2Kdf::new(MIN_MEMORY_COST_KIB, 1, MAX_PARALLELISM + 1).is_err());
