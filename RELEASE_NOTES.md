@@ -1,32 +1,42 @@
-# LunaCrypt 0.4.0
+# LunaCrypt 0.5.0
 
-Library callers can choose Argon2id settings when creating a vault or changing
-its password.
+LunaCrypt supports higher Argon2id costs for custom vaults and lets you set
+lower resource limits when opening a vault from an untrusted source.
 
 ## Password derivation settings
 
-- `KdfParams::argon2id` validates memory in KiB, pass count, and lane count.
-  It accepts 8–128 MiB, one to six passes, and one to eight lanes. Default
-  creation uses 64 MiB, three passes, and four lanes.
-- Use `Volume::create_container_with_kdf_and_options` to create a vault at a
-  path, or `Volume::create_container_on_file_with_kdf_and_options` to create
-  one on an application-supplied file handle.
-- Use `Volume::change_password_with_kdf` to set a new password and Argon2id
-  settings together. `Volume::change_password` preserves the vault's current
-  settings. `Volume::kdf_params` reports the authenticated settings of an open
-  vault.
+| Build | Maximum memory | Maximum passes | Maximum lanes |
+| --- | ---: | ---: | ---: |
+| 64-bit | 4 GiB | 128 | 32 |
+| 32-bit | 1 GiB | 32 | 32 |
 
-Anyone with a copy of the vault can try password guesses offline. Argon2id
-makes each guess cost memory and computation. Lower memory or pass counts make
-guessing cheaper.
+New vaults use 64 MiB, three passes, and four lanes by default. Opening and
+importing accept stored settings up to the platform limits. Higher costs can
+make unlocking slower and require more RAM on each device that opens the vault.
+
+- Use `--max-kdf-memory` and `--max-kdf-passes` to lower either limit for a CLI
+  command. `lunacrypt info` shows the authenticated Argon2id settings after
+  opening the vault.
+- Library callers can pass `KdfLimits` to `open_container_with_kdf_limits`,
+  `open_container_file_with_kdf_limits`, and
+  `import_container_from_reader_with_kdf_limits`. These limits are checked
+  before deriving the password key.
+
+## Other changes
+
+- Updated the locked `serde_json` version to 1.0.157 to address
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) and
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html).
+- Added the LunaCrypt logo to the README and included both logo assets in the
+  repository.
 
 ## Compatibility and upgrading
 
 - Building from source requires Rust 1.87 or newer. Downloaded executables run
   without Rust.
-- Existing vaults open directly with their stored settings. Newly created vaults
-  use the same formats. Single-cipher vaults use format 1. Cascade vaults use
-  format 2 and require LunaCrypt 0.2.0 or later.
+- The vault formats are unchanged. Existing vaults open with their stored
+  settings. Vaults using settings above the old ceilings require LunaCrypt
+  0.5.0 or later, and settings above the 32-bit ceilings require a 64-bit build.
 - Library users can access the new APIs by updating LunaCrypt and their
   application's `Cargo.lock`.
 
