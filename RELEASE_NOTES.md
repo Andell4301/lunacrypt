@@ -1,4 +1,4 @@
-# LunaCrypt 0.5.0
+# LunaCrypt 0.5.1
 
 LunaCrypt supports higher Argon2id costs for custom vaults and lets you set
 lower resource limits when opening a vault from an untrusted source.
@@ -27,6 +27,8 @@ make unlocking slower and require more RAM on each device that opens the vault.
 - Updated the locked `serde_json` version to 1.0.157 to address
   [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) and
   [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html).
+- Updated `serde`, `serde_core`, and `serde_derive` to 1.0.230 to replace the
+  yanked versions that blocked the v0.5.0 release build.
 - Added the LunaCrypt logo to the README and included both logo assets in the
   repository.
 
@@ -35,8 +37,8 @@ make unlocking slower and require more RAM on each device that opens the vault.
 - Building from source requires Rust 1.87 or newer. Downloaded executables run
   without Rust.
 - The vault formats are unchanged. Existing vaults open with their stored
-  settings. Vaults using settings above the old ceilings require LunaCrypt
-  0.5.0 or later, and settings above the 32-bit ceilings require a 64-bit build.
+  settings. Vaults using settings above the old ceilings require a release
+  newer than 0.4.0. Settings above the 32-bit ceilings require a 64-bit build.
 - Library users can access the new APIs by updating LunaCrypt and their
   application's `Cargo.lock`.
 
